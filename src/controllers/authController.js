@@ -176,6 +176,7 @@ exports.updateProfile = async (req, res) => {
       state,
       pincode,
       gstin,
+      logo,
     } = req.body;
 
     if (name && name.trim()) user.name = name.trim();
@@ -200,6 +201,7 @@ exports.updateProfile = async (req, res) => {
         if (pincode !== undefined) tenant.pincode = pincode.trim();
         if (gstin !== undefined) tenant.gstin = gstin.trim().toUpperCase();
         if (phone !== undefined) tenant.phone = phone.trim();
+        if (logo !== undefined) tenant.logo = logo.trim();
         await tenant.save();
 
         // Also sync with BillSetting so receipt reflects the updated businessName/address/phone/gstin

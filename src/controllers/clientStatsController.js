@@ -265,6 +265,7 @@ exports.getClientStats = async (req, res) => {
         gstin: req.tenant.gstin || billSetting?.gstin || '',
         address: billSetting?.address || '',
         tagline: billSetting?.tagline || '',
+        logo: req.tenant.logo || '',
         upiId: billSetting?.upiId || '',
         status: req.tenant.status,
         createdAt: req.tenant.createdAt,
