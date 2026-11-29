@@ -111,7 +111,7 @@ exports.createInvoice = async (req, res) => {
       billSetting = {
         headerTitle: 'TAX INVOICE',
         businessName: tenant.businessName || '',
-        tagline: 'Wholesale & Retail Billing',
+        tagline: '',
         address: [tenant.address, tenant.city, tenant.state].filter(Boolean).join(', ') || '',
         phone: tenant.phone || '',
         gstin: tenant.gstin || '',

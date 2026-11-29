@@ -6,7 +6,7 @@ const billSettingSchema = new mongoose.Schema(
     // Header Configuration
     headerTitle: { type: String, default: 'TAX INVOICE', trim: true },
     businessName: { type: String, trim: true, default: '' },
-    tagline: { type: String, trim: true, default: 'Wholesale & Retail Billing' },
+    tagline: { type: String, trim: true, default: '' },
     address: { type: String, trim: true, default: '' },
     phone: { type: String, trim: true, default: '' },
     email: { type: String, trim: true, default: '' },

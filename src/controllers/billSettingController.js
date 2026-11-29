@@ -12,7 +12,7 @@ exports.getBillSettings = async (req, res) => {
         tenant: tenant._id,
         headerTitle: 'TAX INVOICE',
         businessName: tenant.businessName || '',
-        tagline: 'Wholesale & Retail Billing',
+        tagline: '',
         address: [tenant.address, tenant.city, tenant.state, tenant.pincode].filter(Boolean).join(', ') || '',
         phone: tenant.phone || '',
         email: tenant.email || '',
