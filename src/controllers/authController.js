@@ -5,6 +5,18 @@ const Tenant = require('../models/Tenant');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
 
+function sanitizeTenantForStaff(tenant) {
+  if (!tenant) return null;
+  return {
+    _id: tenant._id,
+    id: tenant._id,
+    businessName: tenant.businessName,
+    slug: tenant.slug,
+    logo: tenant.logo || '',
+    status: tenant.status,
+  };
+}
+
 // Super Admin Login
 exports.superAdminLogin = async (req, res) => {
   try {
@@ -113,7 +125,7 @@ exports.clientAdminLogin = async (req, res) => {
         email: user.email,
         role: user.role,
         designation: user.designation,
-        tenant,
+        tenant: user.role === 'STAFF' ? sanitizeTenantForStaff(tenant) : tenant,
       },
     });
   } catch (error) {
@@ -137,10 +149,8 @@ exports.getProfile = async (req, res) => {
 
     let tenant = null;
     if (user.role === 'STAFF' && user.tenant) {
-      tenant = await Tenant.findById(user.tenant).populate({
-        path: 'currentSubscription',
-        populate: { path: 'plan' },
-      });
+      const rawTenant = await Tenant.findById(user.tenant).lean();
+      tenant = sanitizeTenantForStaff(rawTenant);
     } else {
       tenant = await Tenant.findOne({ owner: user._id }).populate({
         path: 'currentSubscription',
@@ -182,16 +192,24 @@ exports.updateProfile = async (req, res) => {
     if (name && name.trim()) user.name = name.trim();
     if (phone !== undefined) user.phone = phone.trim();
 
-    if (password && password.trim().length >= 4) {
+    if (password !== undefined && password.trim().length > 0) {
+      if (password.trim().length < 6) {
+        return res.status(400).json({ success: false, error: 'Password must be at least 6 characters' });
+      }
       const salt = await bcrypt.genSalt(10);
       user.passwordHash = await bcrypt.hash(password.trim(), salt);
     }
 
     await user.save();
 
-    // If user owns a tenant or is an admin, update tenant
+    // STAFF can only update their personal profile (never Admin / Store details)
     let tenant = null;
-    if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') {
+    if (user.role === 'STAFF') {
+      if (user.tenant) {
+        const rawTenant = await Tenant.findById(user.tenant).lean();
+        tenant = sanitizeTenantForStaff(rawTenant);
+      }
+    } else if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') {
       tenant = await Tenant.findOne({ owner: user._id });
       if (tenant) {
         if (businessName && businessName.trim()) tenant.businessName = businessName.trim();

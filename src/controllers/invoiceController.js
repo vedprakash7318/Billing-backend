@@ -140,7 +140,7 @@ exports.createInvoice = async (req, res) => {
       designation: req.user?.designation || (req.user?.role === 'STAFF' ? 'Cashier' : 'Store Admin'),
     };
 
-    if (req.body.billedBy && req.body.billedBy.name) {
+    if (req.user?.role !== 'STAFF' && req.body.billedBy && req.body.billedBy.name) {
       billedBy = {
         user: req.body.billedBy.user || req.user?._id || null,
         name: req.body.billedBy.name.trim(),
@@ -168,8 +168,14 @@ exports.createInvoice = async (req, res) => {
       billSnapshot: billSetting,
     });
 
-    // Invalidate dashboard stats cache
+    // Invalidate dashboard stats cache (store + billedBy staff)
     await cache.del(`stats_${tenant._id}`);
+    if (billedBy?.user) {
+      await cache.del(`stats_${tenant._id}_staff_${billedBy.user}`);
+    }
+    if (req.user?._id) {
+      await cache.del(`stats_${tenant._id}_staff_${req.user._id}`);
+    }
 
     const receiptUrl = `${clientOrigin.replace(/\/$/, '')}/receipt/${invoice._id}`;
     const storeName = billSetting.businessName || tenant.businessName || 'Store';
@@ -276,6 +282,9 @@ exports.getInvoices = async (req, res) => {
     const paymentMode = req.query.paymentMode;
 
     const filter = { tenant: req.tenant._id };
+    if (req.user?.role === 'STAFF') {
+      filter['billedBy.user'] = req.user._id;
+    }
 
     if (search) {
       const safeSearch = escapeRegex(search);
@@ -323,7 +332,11 @@ exports.getInvoices = async (req, res) => {
 // GET Single Invoice by ID
 exports.getInvoiceById = async (req, res) => {
   try {
-    const invoice = await Invoice.findOne({ _id: req.params.id, tenant: req.tenant._id }).lean();
+    const query = { _id: req.params.id, tenant: req.tenant._id };
+    if (req.user?.role === 'STAFF') {
+      query['billedBy.user'] = req.user._id;
+    }
+    const invoice = await Invoice.findOne(query).lean();
     if (!invoice) {
       return res.status(404).json({ success: false, error: 'Bill/Invoice not found' });
     }
@@ -359,8 +372,13 @@ exports.sendInvoiceReceipt = async (req, res) => {
     const { id } = req.params;
     const { method = 'WHATSAPP', phone, clientOrigin = 'http://localhost:3002' } = req.body;
 
+    const invoiceQuery = { _id: id, tenant: req.tenant._id };
+    if (req.user?.role === 'STAFF') {
+      invoiceQuery['billedBy.user'] = req.user._id;
+    }
+
     const [invoice, tenant, globalSetting] = await Promise.all([
-      Invoice.findOne({ _id: id, tenant: req.tenant._id }),
+      Invoice.findOne(invoiceQuery),
       Tenant.findById(req.tenant._id),
       GlobalSetting.findOne().lean(),
     ]);

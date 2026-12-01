@@ -35,10 +35,30 @@ exports.getEmployees = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
+    // Calculate total actual staff count for this tenant (unfiltered by search/status)
+    const totalStaffCount = await User.countDocuments({ tenant: tenantId, role: 'STAFF' });
+
+    // Quota info from store subscription plan
+    let plan = req.tenant?.currentSubscription?.plan;
+    if (!plan && req.tenant?.currentSubscription) {
+      const Subscription = mongoose.models.Subscription || require('../models/Subscription');
+      const sub = await Subscription.findById(req.tenant.currentSubscription).populate('plan').lean();
+      plan = sub?.plan;
+    }
+
+    const maxStaff = (plan && typeof plan.maxUsers === 'number') ? plan.maxUsers : -1;
+    const isLimitReached = maxStaff > 0 && totalStaffCount >= maxStaff;
+
     return res.json({
       success: true,
       data: employees.map((e) => ({ ...e, id: e._id })),
       total: employees.length,
+      quota: {
+        current: totalStaffCount,
+        max: maxStaff,
+        isLimitReached,
+        planName: plan?.name || 'Current Plan',
+      },
     });
   } catch (error) {
     console.error('getEmployees error:', error);
@@ -71,6 +91,33 @@ exports.getEmployeeById = async (req, res) => {
 // CREATE new employee
 exports.createEmployee = async (req, res) => {
   try {
+    const tenantId = req.tenant._id;
+
+    // Check staff quota from store subscription plan
+    let plan = req.tenant?.currentSubscription?.plan;
+    if (!plan && req.tenant?.currentSubscription) {
+      const Subscription = mongoose.models.Subscription || require('../models/Subscription');
+      const sub = await Subscription.findById(req.tenant.currentSubscription).populate('plan').lean();
+      plan = sub?.plan;
+    }
+
+    const maxStaff = (plan && typeof plan.maxUsers === 'number') ? plan.maxUsers : -1;
+    const currentStaffCount = await User.countDocuments({ tenant: tenantId, role: 'STAFF' });
+
+    if (maxStaff > 0 && currentStaffCount >= maxStaff) {
+      return res.status(403).json({
+        success: false,
+        limitReached: true,
+        error: `Staff limit reached! Your current subscription plan (${plan?.name || 'Current Plan'}) allows up to ${maxStaff} cashier staff account${maxStaff > 1 ? 's' : ''}. Please upgrade your plan to add more staff.`,
+        quota: {
+          current: currentStaffCount,
+          max: maxStaff,
+          isLimitReached: true,
+          planName: plan?.name || 'Current Plan',
+        },
+      });
+    }
+
     const { name, email, phone = '', password, designation = 'Cashier', status = 'ACTIVE' } = req.body;
 
     if (!name || !name.trim()) {

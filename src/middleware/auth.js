@@ -47,6 +47,16 @@ const requireAdmin = (req, res, next) => {
   next();
 };
 
+const requireStoreOwner = (req, res, next) => {
+  if (!req.user || (req.user.role !== 'ADMIN' && req.user.role !== 'SUPER_ADMIN')) {
+    return res.status(403).json({
+      success: false,
+      error: 'Access denied: Only Store Admin can perform this action.',
+    });
+  }
+  next();
+};
+
 const attachTenant = async (req, res, next) => {
   try {
     if (!req.user) {
@@ -123,6 +133,7 @@ module.exports = {
   verifyToken,
   requireSuperAdmin,
   requireAdmin,
+  requireStoreOwner,
   attachTenant,
   requireActiveSubscription,
 };

@@ -16,7 +16,8 @@ function getLocalDateStr(date) {
 exports.getClientStats = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
-    const cacheKey = `stats_${tenantId}`;
+    const isStaff = req.user?.role === 'STAFF';
+    const cacheKey = isStaff ? `stats_${tenantId}_staff_${req.user._id}` : `stats_${tenantId}`;
 
     const cachedStats = await cache.get(cacheKey);
     if (cachedStats) {
@@ -34,6 +35,166 @@ exports.getClientStats = async (req, res) => {
 
     const startOfWeek = new Date(startOfToday);
     startOfWeek.setDate(startOfWeek.getDate() - 6);
+
+    // STAFF DASHBOARD: Only personal sales, today vs yesterday comparison & 7-day performance
+    if (isStaff) {
+      const staffFilter = { tenant: tenantId, 'billedBy.user': req.user._id };
+
+      const [billSetting, globalSetting, weekInvoices, staffRecentInvoices] = await Promise.all([
+        BillSetting.findOne({ tenant: tenantId }).lean(),
+        GlobalSetting.findOne().lean(),
+        Invoice.find(
+          { ...staffFilter, createdAt: { $gte: startOfWeek } },
+          'grandTotal paymentMode createdAt'
+        ).lean(),
+        Invoice.find(staffFilter)
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .select('invoiceNumber customerName customerPhone grandTotal paymentMode createdAt items')
+          .lean(),
+      ]);
+
+      let todaySales = 0, todayCount = 0;
+      let yesterdaySales = 0, yesterdayCount = 0;
+      let weekSales = 0, weekCount = 0;
+
+      const weekMap = {};
+      for (let i = 6; i >= 0; i--) {
+        const d = new Date(startOfToday);
+        d.setDate(d.getDate() - i);
+        const dateStr = getLocalDateStr(d);
+        const dayLabel = i === 0 ? 'Today' : i === 1 ? 'Yesterday' : d.toLocaleDateString('en-IN', { weekday: 'short' });
+        weekMap[dateStr] = { date: dateStr, label: dayLabel, sales: 0, count: 0 };
+      }
+
+      const todayPaymentBreakdown = {
+        UPI: { mode: 'UPI', sales: 0, count: 0 },
+        CASH: { mode: 'Cash', sales: 0, count: 0 },
+        CARD: { mode: 'Card', sales: 0, count: 0 },
+        OTHER: { mode: 'Other', sales: 0, count: 0 },
+      };
+
+      weekInvoices.forEach((inv) => {
+        const invDate = new Date(inv.createdAt);
+        const amount = Number(inv.grandTotal) || 0;
+        const dateStr = getLocalDateStr(invDate);
+
+        weekSales += amount;
+        weekCount += 1;
+        if (weekMap[dateStr]) {
+          weekMap[dateStr].sales += amount;
+          weekMap[dateStr].count += 1;
+        }
+
+        if (invDate >= startOfToday && invDate <= endOfToday) {
+          todaySales += amount;
+          todayCount += 1;
+          const mode = (inv.paymentMode || 'CASH').toUpperCase();
+          if (todayPaymentBreakdown[mode]) {
+            todayPaymentBreakdown[mode].sales += amount;
+            todayPaymentBreakdown[mode].count += 1;
+          } else {
+            todayPaymentBreakdown.OTHER.sales += amount;
+            todayPaymentBreakdown.OTHER.count += 1;
+          }
+        }
+
+        if (invDate >= startOfYesterday && invDate <= endOfYesterday) {
+          yesterdaySales += amount;
+          yesterdayCount += 1;
+        }
+      });
+
+      const salesDifference = todaySales - yesterdaySales;
+      const growthPercent = yesterdaySales > 0
+        ? Math.round(((todaySales - yesterdaySales) / yesterdaySales) * 100)
+        : todaySales > 0 ? 100 : 0;
+
+      const countDifference = todayCount - yesterdayCount;
+      const countGrowthPercent = yesterdayCount > 0
+        ? Math.round(((todayCount - yesterdayCount) / yesterdayCount) * 100)
+        : todayCount > 0 ? 100 : 0;
+
+      const todayAov = todayCount > 0 ? Math.round(todaySales / todayCount) : 0;
+      const yesterdayAov = yesterdayCount > 0 ? Math.round(yesterdaySales / yesterdayCount) : 0;
+      const weekAov = weekCount > 0 ? Math.round(weekSales / weekCount) : 0;
+
+      const dayComparisonChart = [
+        {
+          label: 'Yesterday',
+          date: getLocalDateStr(startOfYesterday),
+          sales: yesterdaySales,
+          count: yesterdayCount,
+          aov: yesterdayAov,
+        },
+        {
+          label: 'Today',
+          date: getLocalDateStr(startOfToday),
+          sales: todaySales,
+          count: todayCount,
+          aov: todayAov,
+        },
+      ];
+
+      const weekChartData = Object.values(weekMap).map((d) => ({
+        ...d,
+        aov: d.count > 0 ? Math.round(d.sales / d.count) : 0,
+      }));
+
+      const staffPayload = {
+        isStaffView: true,
+        staff: {
+          name: req.user.name,
+          designation: req.user.designation || 'Cashier',
+          role: req.user.role,
+        },
+        store: {
+          name: req.tenant.businessName,
+          logo: req.tenant.logo || '',
+          tagline: billSetting?.tagline || '',
+        },
+        staffStats: {
+          today: { sales: todaySales, bills: todayCount, aov: todayAov },
+          yesterday: { sales: yesterdaySales, bills: yesterdayCount, aov: yesterdayAov },
+          week: { sales: weekSales, bills: weekCount, aov: weekAov },
+          comparison: {
+            salesDifference,
+            growthPercent,
+            countDifference,
+            countGrowthPercent,
+          },
+          charts: {
+            day: dayComparisonChart,
+            week: weekChartData,
+          },
+          todayPaymentBreakdown: Object.values(todayPaymentBreakdown).map((p) => ({
+            ...p,
+            percent: todaySales > 0 ? Math.round((p.sales / todaySales) * 100) : 0,
+          })),
+          recentInvoices: staffRecentInvoices.map((inv) => ({
+            id: inv._id,
+            invoiceNumber: inv.invoiceNumber,
+            customerName: inv.customerName || 'Walk-in Customer',
+            customerPhone: inv.customerPhone || '',
+            grandTotal: inv.grandTotal,
+            paymentMode: inv.paymentMode,
+            createdAt: inv.createdAt,
+            itemCount: inv.items?.length || 0,
+          })),
+        },
+        quotas: {
+          smsBalance: req.tenant.smsBalance || 0,
+          whatsAppBalance: req.tenant.whatsAppBalance || 0,
+          isSmsGloballyEnabled: globalSetting?.isSmsGloballyEnabled !== false,
+          isWhatsAppGloballyEnabled: globalSetting?.isWhatsAppGloballyEnabled !== false,
+          smsDisabledNotice: globalSetting?.smsDisabledNotice || 'SMS service is temporarily paused by Admin',
+          whatsAppDisabledNotice: globalSetting?.whatsAppDisabledNotice || 'WhatsApp service is temporarily paused by Admin',
+        },
+      };
+
+      await cache.set(cacheKey, staffPayload, 15);
+      return res.json({ success: true, data: staffPayload });
+    }
 
     const startOfMonth = new Date(startOfToday);
     startOfMonth.setDate(startOfMonth.getDate() - 29);
