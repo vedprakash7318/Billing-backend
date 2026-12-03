@@ -216,7 +216,7 @@ exports.getClientStats = async (req, res) => {
       Product.countDocuments({ tenant: tenantId }),
       Product.countDocuments({ tenant: tenantId, isActive: true }),
       Category.countDocuments({ tenant: tenantId }),
-      User.countDocuments({ tenant: tenantId, role: 'STAFF' }),
+      User.countDocuments({ tenant: tenantId, role: 'STAFF', isDeleted: { $ne: true } }),
       Invoice.countDocuments({ tenant: tenantId }),
       Product.find({ tenant: tenantId })
         .sort({ createdAt: -1 })

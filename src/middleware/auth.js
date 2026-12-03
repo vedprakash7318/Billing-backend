@@ -18,8 +18,8 @@ const verifyToken = async (req, res, next) => {
 
     const decoded = jwt.verify(token, JWT_SECRET);
     const user = await User.findById(decoded.userId).select('-passwordHash');
-    if (!user) {
-      return res.status(401).json({ success: false, error: 'User not found' });
+    if (!user || user.isDeleted) {
+      return res.status(401).json({ success: false, error: 'User not found or account deactivated' });
     }
 
     if (user.status === 'SUSPENDED') {

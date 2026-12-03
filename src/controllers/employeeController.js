@@ -1,6 +1,8 @@
 const bcrypt = require('bcryptjs');
 const mongoose = require('mongoose');
 const User = require('../models/User');
+const Invoice = require('../models/Invoice');
+const cache = require('../utils/cache');
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -14,7 +16,7 @@ exports.getEmployees = async (req, res) => {
     const search = req.query.search ? req.query.search.trim() : '';
     const status = req.query.status;
 
-    const filter = { tenant: tenantId, role: 'STAFF' };
+    const filter = { tenant: tenantId, role: 'STAFF', isDeleted: { $ne: true } };
 
     if (search) {
       const safeSearch = escapeRegex(search);
@@ -35,8 +37,12 @@ exports.getEmployees = async (req, res) => {
       .sort({ createdAt: -1 })
       .lean();
 
-    // Calculate total actual staff count for this tenant (unfiltered by search/status)
-    const totalStaffCount = await User.countDocuments({ tenant: tenantId, role: 'STAFF' });
+    // Calculate total actual active (non-deleted) staff count for this tenant
+    const totalStaffCount = await User.countDocuments({
+      tenant: tenantId,
+      role: 'STAFF',
+      isDeleted: { $ne: true },
+    });
 
     // Quota info from store subscription plan
     let plan = req.tenant?.currentSubscription?.plan;
@@ -66,7 +72,7 @@ exports.getEmployees = async (req, res) => {
   }
 };
 
-// GET single employee by ID
+// GET single employee by ID (with personal billing performance & recent bills)
 exports.getEmployeeById = async (req, res) => {
   try {
     const { id } = req.params;
@@ -74,7 +80,12 @@ exports.getEmployeeById = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
 
-    const employee = await User.findOne({ _id: id, tenant: req.tenant._id, role: 'STAFF' })
+    const employee = await User.findOne({
+      _id: id,
+      tenant: req.tenant._id,
+      role: 'STAFF',
+      isDeleted: { $ne: true },
+    })
       .select('-passwordHash')
       .lean();
 
@@ -82,7 +93,68 @@ exports.getEmployeeById = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
 
-    return res.json({ success: true, data: { ...employee, id: employee._id } });
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const startOfYesterday = new Date(startOfToday);
+    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
+    const endOfYesterday = new Date(startOfToday.getTime() - 1);
+
+    const staffInvoiceFilter = { tenant: req.tenant._id, 'billedBy.user': employee._id };
+    const [allInvoices, recentInvoices] = await Promise.all([
+      Invoice.find(staffInvoiceFilter, 'grandTotal createdAt').lean(),
+      Invoice.find(staffInvoiceFilter)
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .select('invoiceNumber customerName customerPhone grandTotal paymentMode createdAt items')
+        .lean(),
+    ]);
+
+    let todaySales = 0, todayBills = 0;
+    let yesterdaySales = 0, yesterdayBills = 0;
+    let totalSales = 0;
+    const totalBills = allInvoices.length;
+
+    allInvoices.forEach((inv) => {
+      const amt = Number(inv.grandTotal) || 0;
+      const dt = new Date(inv.createdAt);
+      totalSales += amt;
+      if (dt >= startOfToday) {
+        todaySales += amt;
+        todayBills += 1;
+      } else if (dt >= startOfYesterday && dt <= endOfYesterday) {
+        yesterdaySales += amt;
+        yesterdayBills += 1;
+      }
+    });
+
+    const avgBill = totalBills > 0 ? Math.round(totalSales / totalBills) : 0;
+
+    return res.json({
+      success: true,
+      data: {
+        ...employee,
+        id: employee._id,
+        stats: {
+          todaySales,
+          todayBills,
+          yesterdaySales,
+          yesterdayBills,
+          totalSales,
+          totalBills,
+          avgBill,
+        },
+        recentInvoices: recentInvoices.map((inv) => ({
+          id: inv._id,
+          invoiceNumber: inv.invoiceNumber,
+          customerName: inv.customerName || 'Walk-in Customer',
+          customerPhone: inv.customerPhone || '',
+          grandTotal: inv.grandTotal,
+          paymentMode: inv.paymentMode,
+          createdAt: inv.createdAt,
+          itemCount: inv.items?.length || 0,
+        })),
+      },
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -102,7 +174,11 @@ exports.createEmployee = async (req, res) => {
     }
 
     const maxStaff = (plan && typeof plan.maxUsers === 'number') ? plan.maxUsers : -1;
-    const currentStaffCount = await User.countDocuments({ tenant: tenantId, role: 'STAFF' });
+    const currentStaffCount = await User.countDocuments({
+      tenant: tenantId,
+      role: 'STAFF',
+      isDeleted: { $ne: true },
+    });
 
     if (maxStaff > 0 && currentStaffCount >= maxStaff) {
       return res.status(403).json({
@@ -151,6 +227,7 @@ exports.createEmployee = async (req, res) => {
 
     const result = employee.toObject();
     delete result.passwordHash;
+    await cache.del(`stats_${req.tenant._id}`);
 
     return res.status(201).json({
       success: true,
@@ -171,7 +248,12 @@ exports.updateEmployee = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
 
-    const employee = await User.findOne({ _id: id, tenant: req.tenant._id, role: 'STAFF' });
+    const employee = await User.findOne({
+      _id: id,
+      tenant: req.tenant._id,
+      role: 'STAFF',
+      isDeleted: { $ne: true },
+    });
     if (!employee) {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
@@ -215,14 +297,32 @@ exports.deleteEmployee = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
 
-    const employee = await User.findOne({ _id: id, tenant: req.tenant._id, role: 'STAFF' });
+    const employee = await User.findOne({
+      _id: id,
+      tenant: req.tenant._id,
+      role: 'STAFF',
+      isDeleted: { $ne: true },
+    });
     if (!employee) {
       return res.status(404).json({ success: false, error: 'Employee not found' });
     }
 
-    await User.deleteOne({ _id: employee._id });
+    employee.isDeleted = true;
+    employee.deletedAt = new Date();
+    employee.status = 'INACTIVE';
+    if (employee.email && !employee.email.startsWith('deleted_')) {
+      employee.deletedEmail = employee.email;
+      employee.email = `deleted_${Date.now()}_${employee.email}`;
+    }
+    await employee.save();
 
-    return res.json({ success: true, message: 'Employee removed successfully' });
+    await cache.del(`stats_${req.tenant._id}`);
+    await cache.del(`stats_${req.tenant._id}_staff_${employee._id}`);
+
+    return res.json({
+      success: true,
+      message: 'Employee soft-deleted successfully (billing history preserved)',
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

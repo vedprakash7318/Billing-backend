@@ -70,6 +70,10 @@ exports.clientAdminLogin = async (req, res) => {
       return res.status(401).json({ success: false, error: 'Invalid user credentials' });
     }
 
+    if (user.isDeleted) {
+      return res.status(403).json({ success: false, error: 'This staff account has been removed by Store Admin' });
+    }
+
     if (user.status === 'SUSPENDED') {
       return res.status(403).json({ success: false, error: 'Your account is suspended' });
     }
