@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
+const Counter = require('../models/Counter');
 const BillSetting = require('../models/BillSetting');
 const Product = require('../models/Product');
 const Tenant = require('../models/Tenant');
@@ -17,6 +18,37 @@ function generateInvoiceNumber() {
   const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
   const randomPart = Math.floor(1000 + Math.random() * 9000);
   return `INV-${dateStr}-${randomPart}`;
+}
+
+async function getNextInvoiceShortCode() {
+  let doc = await Counter.findOneAndUpdate(
+    { _id: 'invoice_public_code' },
+    { $inc: { seq: 1 } },
+    { new: true }
+  );
+  if (!doc) {
+    try {
+      doc = await Counter.create({ _id: 'invoice_public_code', seq: 101 });
+    } catch (err) {
+      doc = await Counter.findOneAndUpdate(
+        { _id: 'invoice_public_code' },
+        { $inc: { seq: 1 } },
+        { new: true }
+      );
+    }
+  }
+  return String(doc.seq);
+}
+
+function buildPublicReceiptUrl(clientOrigin, invoice) {
+  const base = (clientOrigin || 'http://localhost:3002').replace(/\/$/, '');
+  const code = invoice?.shortCode || invoice?._id;
+  return `${base}/${code}`;
+}
+
+function buildShareMessage(storeName, receiptUrl) {
+  const cleanStore = (storeName || 'Store').trim();
+  return `Download your bill from ${cleanStore} click here: ${receiptUrl} Powered by DigiCoders`;
 }
 
 // CREATE / GENERATE NEW BILL
@@ -149,8 +181,11 @@ exports.createInvoice = async (req, res) => {
       };
     }
 
+    const shortCode = await getNextInvoiceShortCode();
+
     const invoice = await Invoice.create({
       invoiceNumber,
+      shortCode,
       tenant: tenant._id,
       customerName: customerName ? customerName.trim() : 'Walk-in Customer',
       customerPhone: customerPhone ? customerPhone.trim() : '',
@@ -177,9 +212,9 @@ exports.createInvoice = async (req, res) => {
       await cache.del(`stats_${tenant._id}_staff_${req.user._id}`);
     }
 
-    const receiptUrl = `${clientOrigin.replace(/\/$/, '')}/receipt/${invoice._id}`;
+    const receiptUrl = buildPublicReceiptUrl(clientOrigin, invoice);
     const storeName = billSetting.businessName || tenant.businessName || 'Store';
-    const messageText = `Thank you for shopping at ${storeName}! Your Bill #${invoice.invoiceNumber} for Rs.${invoice.grandTotal.toFixed(2)} (${paymentMode}) is ready. View receipt: ${receiptUrl}`;
+    const messageText = buildShareMessage(storeName, receiptUrl);
 
     let whatsappUrl = null;
     let quotaDeducted = false;
@@ -347,15 +382,20 @@ exports.getInvoiceById = async (req, res) => {
 };
 
 
-// PUBLIC: Get Digital Receipt by Invoice ID (for SMS / WhatsApp link)
+// PUBLIC: Get Digital Receipt by Short Code (e.g. 101) or Invoice ID (for SMS / WhatsApp link)
 exports.getPublicReceipt = async (req, res) => {
   try {
     const { id } = req.params;
-    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+    if (!id || !id.trim()) {
       return res.status(404).json({ success: false, error: 'Invalid receipt link' });
     }
 
-    const invoice = await Invoice.findById(id).lean();
+    const cleanId = id.trim();
+    let invoice = await Invoice.findOne({ shortCode: cleanId }).lean();
+    if (!invoice && mongoose.Types.ObjectId.isValid(cleanId)) {
+      invoice = await Invoice.findById(cleanId).lean();
+    }
+
     if (!invoice) {
       return res.status(404).json({ success: false, error: 'Receipt not found' });
     }
@@ -392,9 +432,14 @@ exports.sendInvoiceReceipt = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Valid customer phone number is required' });
     }
 
-    const receiptUrl = `${clientOrigin.replace(/\/$/, '')}/receipt/${invoice._id}`;
-    const storeName = req.tenant.businessName || 'Store';
-    const messageText = `Thank you for shopping at ${storeName}! Your Bill #${invoice.invoiceNumber} for Rs.${invoice.grandTotal.toFixed(2)} is ready. View receipt: ${receiptUrl}`;
+    if (!invoice.shortCode) {
+      invoice.shortCode = await getNextInvoiceShortCode();
+      await invoice.save();
+    }
+
+    const receiptUrl = buildPublicReceiptUrl(clientOrigin, invoice);
+    const storeName = invoice.billSnapshot?.businessName || req.tenant.businessName || 'Store';
+    const messageText = buildShareMessage(storeName, receiptUrl);
 
     if (method === 'SMS') {
       if (globalSetting?.isSmsGloballyEnabled === false) {
@@ -425,6 +470,8 @@ exports.sendInvoiceReceipt = async (req, res) => {
       return res.json({
         success: true,
         message: `SMS sent successfully to ${targetPhone} (deducted from ${deductResult.deductedFrom})`,
+        receiptUrl,
+        messageText,
         newBalance: deductResult.newTotal,
         deductedFrom: deductResult.deductedFrom,
       });
@@ -460,6 +507,8 @@ exports.sendInvoiceReceipt = async (req, res) => {
       return res.json({
         success: true,
         message: `WhatsApp receipt ready for ${phoneWithCountry} (deducted from ${deductResult.deductedFrom})`,
+        receiptUrl,
+        messageText,
         whatsappUrl,
         newBalance: deductResult.newTotal,
         deductedFrom: deductResult.deductedFrom,
