@@ -173,21 +173,12 @@ exports.createInvoice = async (req, res) => {
       exists = await Invoice.findOne({ tenant: tenant._id, invoiceNumber });
     }
 
-    let billedBy = {
+    const billedBy = {
       user: req.user?._id || null,
       name: req.user?.name || (req.user?.role === 'STAFF' ? 'Staff' : 'Admin'),
       role: req.user?.role || 'ADMIN',
       designation: req.user?.designation || (req.user?.role === 'STAFF' ? 'Cashier' : 'Store Admin'),
     };
-
-    if (req.user?.role !== 'STAFF' && req.body.billedBy && req.body.billedBy.name) {
-      billedBy = {
-        user: req.body.billedBy.user || req.user?._id || null,
-        name: req.body.billedBy.name.trim(),
-        role: req.body.billedBy.role || req.user?.role || 'STAFF',
-        designation: req.body.billedBy.designation || 'Cashier',
-      };
-    }
 
     const billSlug = await generateUniqueBillSlug();
     const shopSlug = resolveShopSlug(tenant);
