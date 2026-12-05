@@ -12,7 +12,7 @@ const invoiceItemSchema = new mongoose.Schema({
 const invoiceSchema = new mongoose.Schema(
   {
     invoiceNumber: { type: String, required: true, trim: true, index: true },
-    shortCode: { type: String, trim: true, unique: true, sparse: true, index: true },
+    slug: { type: String, trim: true, lowercase: true, unique: true, sparse: true, index: true },
     tenant: { type: mongoose.Schema.Types.ObjectId, ref: 'Tenant', required: true, index: true },
     customerName: { type: String, trim: true, default: 'Walk-in Customer' },
     customerPhone: { type: String, trim: true, default: '' },

@@ -56,8 +56,8 @@ app.use('/api/super-admin/settings', superAdminSettingsRoutes);
 app.use('/api/super-admin/addons', superAdminAddOnRoutes);
 app.use('/api/webhooks', webhookRoutes);
 
-// Public Digital Receipt Route (for SMS / WhatsApp link)
-app.get('/api/public/receipt/:id', invoiceController.getPublicReceipt);
+// Public Digital Receipt Route (for SMS / WhatsApp link with shop slug + unique bill slug)
+app.get('/api/public/receipt/:shopSlug/:billSlug', invoiceController.getPublicReceipt);
 
 // Health check
 app.get('/api/health', (req, res) => {

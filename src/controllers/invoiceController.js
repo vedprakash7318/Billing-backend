@@ -1,6 +1,6 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Invoice = require('../models/Invoice');
-const Counter = require('../models/Counter');
 const BillSetting = require('../models/BillSetting');
 const Product = require('../models/Product');
 const Tenant = require('../models/Tenant');
@@ -20,30 +20,38 @@ function generateInvoiceNumber() {
   return `INV-${dateStr}-${randomPart}`;
 }
 
-async function getNextInvoiceShortCode() {
-  let doc = await Counter.findOneAndUpdate(
-    { _id: 'invoice_public_code' },
-    { $inc: { seq: 1 } },
-    { new: true }
-  );
-  if (!doc) {
-    try {
-      doc = await Counter.create({ _id: 'invoice_public_code', seq: 101 });
-    } catch (err) {
-      doc = await Counter.findOneAndUpdate(
-        { _id: 'invoice_public_code' },
-        { $inc: { seq: 1 } },
-        { new: true }
-      );
-    }
+const SLUG_ALPHABET = 'abcdefghjkmnpqrstuvwxyz23456789';
+
+function createRandomSlug(length = 8) {
+  const bytes = crypto.randomBytes(length);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += SLUG_ALPHABET[bytes[i] % SLUG_ALPHABET.length];
   }
-  return String(doc.seq);
+  return out;
 }
 
-function buildPublicReceiptUrl(clientOrigin, invoice) {
+async function generateUniqueBillSlug() {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const candidate = createRandomSlug(8);
+    const exists = await Invoice.exists({ slug: candidate });
+    if (!exists) return candidate;
+  }
+  return createRandomSlug(12);
+}
+
+function resolveShopSlug(tenant) {
+  if (tenant?.slug) return tenant.slug.toLowerCase().trim();
+  const base = (tenant?.businessName || 'store')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return base || 'store';
+}
+
+function buildPublicReceiptUrl(clientOrigin, shopSlug, billSlug) {
   const base = (clientOrigin || 'http://localhost:3002').replace(/\/$/, '');
-  const code = invoice?.shortCode || invoice?._id;
-  return `${base}/${code}`;
+  return `${base}/${shopSlug}/${billSlug}`;
 }
 
 function buildShareMessage(storeName, receiptUrl) {
@@ -181,11 +189,12 @@ exports.createInvoice = async (req, res) => {
       };
     }
 
-    const shortCode = await getNextInvoiceShortCode();
+    const billSlug = await generateUniqueBillSlug();
+    const shopSlug = resolveShopSlug(tenant);
 
     const invoice = await Invoice.create({
       invoiceNumber,
-      shortCode,
+      slug: billSlug,
       tenant: tenant._id,
       customerName: customerName ? customerName.trim() : 'Walk-in Customer',
       customerPhone: customerPhone ? customerPhone.trim() : '',
@@ -212,7 +221,7 @@ exports.createInvoice = async (req, res) => {
       await cache.del(`stats_${tenant._id}_staff_${req.user._id}`);
     }
 
-    const receiptUrl = buildPublicReceiptUrl(clientOrigin, invoice);
+    const receiptUrl = buildPublicReceiptUrl(clientOrigin, shopSlug, invoice.slug);
     const storeName = billSetting.businessName || tenant.businessName || 'Store';
     const messageText = buildShareMessage(storeName, receiptUrl);
 
@@ -296,6 +305,7 @@ exports.createInvoice = async (req, res) => {
       data: {
         ...invoice.toObject(),
         id: invoice._id,
+        shopSlug,
         receiptUrl,
         whatsappUrl,
         messageText,
@@ -346,10 +356,23 @@ exports.getInvoices = async (req, res) => {
     ]);
 
     const totalPages = Math.ceil(total / limit) || 1;
+    const shopSlug = resolveShopSlug(req.tenant);
+
+    // Ensure every returned invoice has a secure unique slug
+    const enriched = await Promise.all(
+      invoices.map(async (inv) => {
+        let slug = inv.slug;
+        if (!slug) {
+          slug = await generateUniqueBillSlug();
+          await Invoice.updateOne({ _id: inv._id, slug: { $exists: false } }, { $set: { slug } }).catch(() => {});
+        }
+        return { ...inv, id: inv._id, slug, shopSlug };
+      })
+    );
 
     return res.json({
       success: true,
-      data: invoices.map((inv) => ({ ...inv, id: inv._id })),
+      data: enriched,
       pagination: {
         page,
         limit,
@@ -375,32 +398,46 @@ exports.getInvoiceById = async (req, res) => {
     if (!invoice) {
       return res.status(404).json({ success: false, error: 'Bill/Invoice not found' });
     }
-    return res.json({ success: true, data: { ...invoice, id: invoice._id } });
+    let slug = invoice.slug;
+    if (!slug) {
+      slug = await generateUniqueBillSlug();
+      await Invoice.updateOne({ _id: invoice._id }, { $set: { slug } }).catch(() => {});
+    }
+    const shopSlug = resolveShopSlug(req.tenant);
+    return res.json({ success: true, data: { ...invoice, id: invoice._id, slug, shopSlug } });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
 };
 
 
-// PUBLIC: Get Digital Receipt by Short Code (e.g. 101) or Invoice ID (for SMS / WhatsApp link)
+// PUBLIC: Get Digital Receipt strictly by shopSlug + unique bill slug (never by guessable ID)
 exports.getPublicReceipt = async (req, res) => {
   try {
-    const { id } = req.params;
-    if (!id || !id.trim()) {
+    const { shopSlug, billSlug } = req.params;
+    if (!shopSlug || !billSlug || !shopSlug.trim() || !billSlug.trim()) {
       return res.status(404).json({ success: false, error: 'Invalid receipt link' });
     }
 
-    const cleanId = id.trim();
-    let invoice = await Invoice.findOne({ shortCode: cleanId }).lean();
-    if (!invoice && mongoose.Types.ObjectId.isValid(cleanId)) {
-      invoice = await Invoice.findById(cleanId).lean();
+    const cleanShopSlug = shopSlug.trim().toLowerCase();
+    const cleanBillSlug = billSlug.trim().toLowerCase();
+
+    const tenant = await Tenant.findOne({ slug: cleanShopSlug })
+      .select('_id slug businessName status')
+      .lean();
+    if (!tenant) {
+      return res.status(404).json({ success: false, error: 'Receipt not found' });
     }
 
+    const invoice = await Invoice.findOne({ tenant: tenant._id, slug: cleanBillSlug }).lean();
     if (!invoice) {
       return res.status(404).json({ success: false, error: 'Receipt not found' });
     }
 
-    return res.json({ success: true, data: { ...invoice, id: invoice._id } });
+    return res.json({
+      success: true,
+      data: { ...invoice, id: invoice._id, shopSlug: tenant.slug },
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }
@@ -432,12 +469,13 @@ exports.sendInvoiceReceipt = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Valid customer phone number is required' });
     }
 
-    if (!invoice.shortCode) {
-      invoice.shortCode = await getNextInvoiceShortCode();
+    if (!invoice.slug) {
+      invoice.slug = await generateUniqueBillSlug();
       await invoice.save();
     }
 
-    const receiptUrl = buildPublicReceiptUrl(clientOrigin, invoice);
+    const shopSlug = resolveShopSlug(tenant || req.tenant);
+    const receiptUrl = buildPublicReceiptUrl(clientOrigin, shopSlug, invoice.slug);
     const storeName = invoice.billSnapshot?.businessName || req.tenant.businessName || 'Store';
     const messageText = buildShareMessage(storeName, receiptUrl);
 
