@@ -17,16 +17,9 @@ const supportTicketSchema = new mongoose.Schema(
     creatorDesignation: { type: String, trim: true, default: '' },
     category: {
       type: String,
-      enum: [
-        'BILLING_POS',
-        'PRINTER_HARDWARE',
-        'SUBSCRIPTION_PAYMENT',
-        'SMS_WHATSAPP',
-        'ACCOUNT_ACCESS',
-        'BUG_ISSUE',
-        'OTHER',
-      ],
-      default: 'OTHER',
+      trim: true,
+      default: 'Other Issue',
+      maxlength: 100,
     },
     priority: {
       type: String,

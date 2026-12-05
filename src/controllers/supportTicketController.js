@@ -1,6 +1,28 @@
 const mongoose = require('mongoose');
 const SupportTicket = require('../models/SupportTicket');
 const Tenant = require('../models/Tenant');
+const GlobalSetting = require('../models/GlobalSetting');
+
+const DEFAULT_SUPPORT_CATEGORIES = [
+  { label: 'Billing & POS', adminOnly: false, isActive: true },
+  { label: 'Thermal Printer / Bluetooth', adminOnly: false, isActive: true },
+  { label: 'Subscription & Payment', adminOnly: true, isActive: true },
+  { label: 'SMS & WhatsApp Receipts', adminOnly: true, isActive: true },
+  { label: 'Login & Account Access', adminOnly: false, isActive: true },
+  { label: 'App Bug / Error', adminOnly: false, isActive: true },
+  { label: 'Other Issue', adminOnly: false, isActive: true },
+];
+
+async function ensureGlobalSettingWithCategories() {
+  let settings = await GlobalSetting.findOne();
+  if (!settings) {
+    settings = await GlobalSetting.create({ supportCategories: DEFAULT_SUPPORT_CATEGORIES });
+  } else if (!Array.isArray(settings.supportCategories) || settings.supportCategories.length === 0) {
+    settings.supportCategories = DEFAULT_SUPPORT_CATEGORIES;
+    await settings.save();
+  }
+  return settings;
+}
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -17,13 +39,32 @@ async function generateTicketNumber() {
   return `TKT-${Date.now().toString().slice(-7)}`;
 }
 
+// CLIENT ADMIN / STAFF: Get active dynamic support problem categories
+exports.getClientCategories = async (req, res) => {
+  try {
+    const settings = await ensureGlobalSettingWithCategories();
+    const isStaff = req.user?.role === 'STAFF';
+    const categories = (settings.supportCategories || [])
+      .filter((c) => c.isActive !== false && (!isStaff || !c.adminOnly))
+      .map((c) => ({
+        id: c._id,
+        label: c.label,
+        adminOnly: Boolean(c.adminOnly),
+      }));
+
+    return res.json({ success: true, data: categories });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to load categories' });
+  }
+};
+
 // CLIENT ADMIN / STAFF: Create a new support ticket (token)
 exports.createTicket = async (req, res) => {
   try {
     const {
       subject,
       description,
-      category = 'OTHER',
+      category = 'Other Issue',
       priority = 'MEDIUM',
     } = req.body;
 
@@ -34,16 +75,8 @@ exports.createTicket = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Please describe your issue' });
     }
 
-    const validCategories = [
-      'BILLING_POS',
-      'PRINTER_HARDWARE',
-      'SUBSCRIPTION_PAYMENT',
-      'SMS_WHATSAPP',
-      'ACCOUNT_ACCESS',
-      'BUG_ISSUE',
-      'OTHER',
-    ];
     const validPriorities = ['LOW', 'MEDIUM', 'HIGH', 'URGENT'];
+    const cleanCategory = category && String(category).trim() ? String(category).trim() : 'Other Issue';
 
     const ticketNumber = await generateTicketNumber();
 
@@ -57,7 +90,7 @@ exports.createTicket = async (req, res) => {
       creatorRole: req.user.role === 'STAFF' ? 'STAFF' : 'ADMIN',
       creatorDesignation:
         req.user.role === 'STAFF' ? req.user.designation || 'Cashier' : 'Store Admin',
-      category: validCategories.includes(category) ? category : 'OTHER',
+      category: cleanCategory.slice(0, 100),
       priority: validPriorities.includes(priority) ? priority : 'MEDIUM',
       subject: subject.trim(),
       description: description.trim(),
@@ -260,5 +293,123 @@ exports.updateTicketResolution = async (req, res) => {
   } catch (error) {
     console.error('updateTicketResolution error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to update ticket' });
+  }
+};
+
+// SUPER ADMIN: Get all support categories (dynamic management)
+exports.getSuperAdminCategories = async (req, res) => {
+  try {
+    const settings = await ensureGlobalSettingWithCategories();
+    const list = (settings.supportCategories || []).map((c) => ({
+      id: c._id,
+      _id: c._id,
+      label: c.label,
+      adminOnly: Boolean(c.adminOnly),
+      isActive: c.isActive !== false,
+    }));
+    return res.json({ success: true, data: list });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to load categories' });
+  }
+};
+
+// SUPER ADMIN: Add new support category
+exports.addSupportCategory = async (req, res) => {
+  try {
+    const { label, adminOnly = false } = req.body;
+    if (!label || !label.trim()) {
+      return res.status(400).json({ success: false, error: 'Category label is required' });
+    }
+
+    const cleanLabel = label.trim();
+    const settings = await ensureGlobalSettingWithCategories();
+    const dup = settings.supportCategories.find(
+      (c) => c.label.toLowerCase() === cleanLabel.toLowerCase()
+    );
+    if (dup) {
+      return res.status(409).json({ success: false, error: 'Category already exists' });
+    }
+
+    settings.supportCategories.push({
+      label: cleanLabel,
+      adminOnly: Boolean(adminOnly),
+      isActive: true,
+    });
+    await settings.save();
+
+    return res.status(201).json({
+      success: true,
+      message: 'Problem category added successfully',
+      data: settings.supportCategories.map((c) => ({
+        id: c._id,
+        _id: c._id,
+        label: c.label,
+        adminOnly: Boolean(c.adminOnly),
+        isActive: c.isActive !== false,
+      })),
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to add category' });
+  }
+};
+
+// SUPER ADMIN: Update support category
+exports.updateSupportCategory = async (req, res) => {
+  try {
+    const { catId } = req.params;
+    const { label, adminOnly, isActive } = req.body;
+    const settings = await ensureGlobalSettingWithCategories();
+    const item = settings.supportCategories.id(catId);
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'Category not found' });
+    }
+
+    if (label !== undefined && label.trim()) item.label = label.trim();
+    if (adminOnly !== undefined) item.adminOnly = Boolean(adminOnly);
+    if (isActive !== undefined) item.isActive = Boolean(isActive);
+    await settings.save();
+
+    return res.json({
+      success: true,
+      message: 'Category updated',
+      data: settings.supportCategories.map((c) => ({
+        id: c._id,
+        _id: c._id,
+        label: c.label,
+        adminOnly: Boolean(c.adminOnly),
+        isActive: c.isActive !== false,
+      })),
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to update category' });
+  }
+};
+
+// SUPER ADMIN: Delete support category
+exports.deleteSupportCategory = async (req, res) => {
+  try {
+    const { catId } = req.params;
+    const settings = await ensureGlobalSettingWithCategories();
+    const item = settings.supportCategories.id(catId);
+    if (!item) {
+      return res.status(404).json({ success: false, error: 'Category not found' });
+    }
+
+    item.deleteOne();
+    await settings.save();
+
+    return res.json({
+      success: true,
+      message: 'Category removed',
+      data: settings.supportCategories.map((c) => ({
+        id: c._id,
+        _id: c._id,
+        label: c.label,
+        adminOnly: Boolean(c.adminOnly),
+        isActive: c.isActive !== false,
+      })),
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to delete category' });
   }
 };
