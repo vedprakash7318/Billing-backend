@@ -4,14 +4,23 @@ const Tenant = require('../models/Tenant');
 const GlobalSetting = require('../models/GlobalSetting');
 
 const DEFAULT_SUPPORT_CATEGORIES = [
-  { label: 'Billing & POS', adminOnly: false, isActive: true },
-  { label: 'Thermal Printer / Bluetooth', adminOnly: false, isActive: true },
-  { label: 'Subscription & Payment', adminOnly: true, isActive: true },
-  { label: 'SMS & WhatsApp Receipts', adminOnly: true, isActive: true },
-  { label: 'Login & Account Access', adminOnly: false, isActive: true },
-  { label: 'App Bug / Error', adminOnly: false, isActive: true },
-  { label: 'Other Issue', adminOnly: false, isActive: true },
+  { label: 'Billing & POS', isActive: true },
+  { label: 'Thermal Printer / Bluetooth', isActive: true },
+  { label: 'Subscription & Payment', isActive: true },
+  { label: 'SMS & WhatsApp Receipts', isActive: true },
+  { label: 'Login & Account Access', isActive: true },
+  { label: 'App Bug / Error', isActive: true },
+  { label: 'Other Issue', isActive: true },
 ];
+
+function formatCategories(list = []) {
+  return list.map((c) => ({
+    id: c._id,
+    _id: c._id,
+    label: c.label,
+    isActive: c.isActive !== false,
+  }));
+}
 
 async function ensureGlobalSettingWithCategories() {
   let settings = await GlobalSetting.findOne();
@@ -39,17 +48,15 @@ async function generateTicketNumber() {
   return `TKT-${Date.now().toString().slice(-7)}`;
 }
 
-// CLIENT ADMIN / STAFF: Get active dynamic support problem categories
+// CLIENT ADMIN / STAFF: Get active dynamic support problem categories (visible to everyone)
 exports.getClientCategories = async (req, res) => {
   try {
     const settings = await ensureGlobalSettingWithCategories();
-    const isStaff = req.user?.role === 'STAFF';
     const categories = (settings.supportCategories || [])
-      .filter((c) => c.isActive !== false && (!isStaff || !c.adminOnly))
+      .filter((c) => c.isActive !== false)
       .map((c) => ({
         id: c._id,
         label: c.label,
-        adminOnly: Boolean(c.adminOnly),
       }));
 
     return res.json({ success: true, data: categories });
@@ -300,14 +307,7 @@ exports.updateTicketResolution = async (req, res) => {
 exports.getSuperAdminCategories = async (req, res) => {
   try {
     const settings = await ensureGlobalSettingWithCategories();
-    const list = (settings.supportCategories || []).map((c) => ({
-      id: c._id,
-      _id: c._id,
-      label: c.label,
-      adminOnly: Boolean(c.adminOnly),
-      isActive: c.isActive !== false,
-    }));
-    return res.json({ success: true, data: list });
+    return res.json({ success: true, data: formatCategories(settings.supportCategories) });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to load categories' });
   }
@@ -316,7 +316,7 @@ exports.getSuperAdminCategories = async (req, res) => {
 // SUPER ADMIN: Add new support category
 exports.addSupportCategory = async (req, res) => {
   try {
-    const { label, adminOnly = false } = req.body;
+    const { label } = req.body;
     if (!label || !label.trim()) {
       return res.status(400).json({ success: false, error: 'Category label is required' });
     }
@@ -332,7 +332,6 @@ exports.addSupportCategory = async (req, res) => {
 
     settings.supportCategories.push({
       label: cleanLabel,
-      adminOnly: Boolean(adminOnly),
       isActive: true,
     });
     await settings.save();
@@ -340,13 +339,7 @@ exports.addSupportCategory = async (req, res) => {
     return res.status(201).json({
       success: true,
       message: 'Problem category added successfully',
-      data: settings.supportCategories.map((c) => ({
-        id: c._id,
-        _id: c._id,
-        label: c.label,
-        adminOnly: Boolean(c.adminOnly),
-        isActive: c.isActive !== false,
-      })),
+      data: formatCategories(settings.supportCategories),
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to add category' });
@@ -357,7 +350,7 @@ exports.addSupportCategory = async (req, res) => {
 exports.updateSupportCategory = async (req, res) => {
   try {
     const { catId } = req.params;
-    const { label, adminOnly, isActive } = req.body;
+    const { label, isActive } = req.body;
     const settings = await ensureGlobalSettingWithCategories();
     const item = settings.supportCategories.id(catId);
     if (!item) {
@@ -365,20 +358,13 @@ exports.updateSupportCategory = async (req, res) => {
     }
 
     if (label !== undefined && label.trim()) item.label = label.trim();
-    if (adminOnly !== undefined) item.adminOnly = Boolean(adminOnly);
     if (isActive !== undefined) item.isActive = Boolean(isActive);
     await settings.save();
 
     return res.json({
       success: true,
       message: 'Category updated',
-      data: settings.supportCategories.map((c) => ({
-        id: c._id,
-        _id: c._id,
-        label: c.label,
-        adminOnly: Boolean(c.adminOnly),
-        isActive: c.isActive !== false,
-      })),
+      data: formatCategories(settings.supportCategories),
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to update category' });
@@ -401,13 +387,7 @@ exports.deleteSupportCategory = async (req, res) => {
     return res.json({
       success: true,
       message: 'Category removed',
-      data: settings.supportCategories.map((c) => ({
-        id: c._id,
-        _id: c._id,
-        label: c.label,
-        adminOnly: Boolean(c.adminOnly),
-        isActive: c.isActive !== false,
-      })),
+      data: formatCategories(settings.supportCategories),
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to delete category' });
