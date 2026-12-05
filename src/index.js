@@ -27,6 +27,8 @@ const adminSubscriptionRoutes = require('./routes/adminSubscriptionRoutes');
 const adminPaymentModeRoutes = require('./routes/adminPaymentModeRoutes');
 const superAdminSettingsRoutes = require('./routes/superAdminSettingsRoutes');
 const superAdminAddOnRoutes = require('./routes/superAdminAddOnRoutes');
+const adminTicketRoutes = require('./routes/adminTicketRoutes');
+const superAdminTicketRoutes = require('./routes/superAdminTicketRoutes');
 const webhookRoutes = require('./routes/webhookRoutes');
 const invoiceController = require('./controllers/invoiceController');
 
@@ -54,6 +56,8 @@ app.use('/api/admin/subscription', adminSubscriptionRoutes);
 app.use('/api/admin/payment-modes', adminPaymentModeRoutes);
 app.use('/api/super-admin/settings', superAdminSettingsRoutes);
 app.use('/api/super-admin/addons', superAdminAddOnRoutes);
+app.use('/api/admin/tickets', adminTicketRoutes);
+app.use('/api/super-admin/tickets', superAdminTicketRoutes);
 app.use('/api/webhooks', webhookRoutes);
 
 // Public Digital Receipt Route (for SMS / WhatsApp link with shop slug + unique bill slug)
