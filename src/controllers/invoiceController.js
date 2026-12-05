@@ -203,8 +203,9 @@ exports.createInvoice = async (req, res) => {
       billSnapshot: billSetting,
     });
 
-    // Invalidate dashboard stats cache (store + billedBy staff)
+    // Invalidate dashboard & invoice list caches (store + billedBy staff)
     await cache.del(`stats_${tenant._id}`);
+    await cache.delPattern(`invoices_${tenant._id}_`);
     if (billedBy?.user) {
       await cache.del(`stats_${tenant._id}_staff_${billedBy.user}`);
     }
@@ -317,6 +318,16 @@ exports.getInvoices = async (req, res) => {
     const search = req.query.search ? req.query.search.trim() : '';
     const paymentMode = req.query.paymentMode;
 
+    const isCacheable = !search && page <= 2;
+    const roleScope = req.user?.role === 'STAFF' ? `staff_${req.user._id}` : 'admin';
+    const invCacheKey = `invoices_${req.tenant._id}_${roleScope}_p${page}_l${limit}_m${paymentMode || 'ALL'}`;
+    if (isCacheable) {
+      const cached = await cache.get(invCacheKey);
+      if (cached) {
+        return res.json({ ...cached, fromCache: true });
+      }
+    }
+
     const filter = { tenant: req.tenant._id };
     if (req.user?.role === 'STAFF') {
       filter['billedBy.user'] = req.user._id;
@@ -361,7 +372,7 @@ exports.getInvoices = async (req, res) => {
       })
     );
 
-    return res.json({
+    const payload = {
       success: true,
       data: enriched,
       pagination: {
@@ -372,7 +383,13 @@ exports.getInvoices = async (req, res) => {
         hasNext: page < totalPages,
         hasPrev: page > 1,
       },
-    });
+    };
+
+    if (isCacheable) {
+      await cache.set(invCacheKey, payload, 30);
+    }
+
+    return res.json(payload);
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
   }

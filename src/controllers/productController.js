@@ -44,6 +44,14 @@ exports.getProducts = async (req, res) => {
     const sortOrder = req.query.sortOrder === 'asc' ? 1 : -1;
 
     const filter = { tenant: req.tenant._id };
+    const isCacheable = !search;
+    const prodCacheKey = `products_${req.tenant._id}_p${page}_l${limit}_c${categoryId || 'ALL'}_s${status || 'ALL'}_${sortBy}_${sortOrder}`;
+    if (isCacheable) {
+      const cached = await cache.get(prodCacheKey);
+      if (cached) {
+        return res.json({ ...cached, fromCache: true });
+      }
+    }
 
     if (search) {
       const safeSearch = escapeRegex(search);
@@ -85,8 +93,7 @@ exports.getProducts = async (req, res) => {
     }));
 
     const totalPages = Math.ceil(total / limit) || 1;
-
-    return res.json({
+    const payload = {
       success: true,
       data: formatted,
       pagination: {
@@ -97,7 +104,13 @@ exports.getProducts = async (req, res) => {
         hasNext: page < totalPages,
         hasPrev: page > 1,
       },
-    });
+    };
+
+    if (isCacheable) {
+      await cache.set(prodCacheKey, payload, 45);
+    }
+
+    return res.json(payload);
   } catch (error) {
     console.error('getProducts error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Error fetching products' });
@@ -196,6 +209,7 @@ exports.createProduct = async (req, res) => {
     // Invalidate caches
     await cache.del(`stats_${req.tenant._id}`);
     await cache.del(`cats_${req.tenant._id}`);
+    await cache.delPattern(`products_${req.tenant._id}_`);
 
     return res.status(201).json({
       success: true,
@@ -281,6 +295,7 @@ exports.updateProduct = async (req, res) => {
     // Invalidate caches
     await cache.del(`stats_${req.tenant._id}`);
     await cache.del(`cats_${req.tenant._id}`);
+    await cache.delPattern(`products_${req.tenant._id}_`);
 
     return res.json({
       success: true,
@@ -305,6 +320,7 @@ exports.deleteProduct = async (req, res) => {
     // Invalidate caches
     await cache.del(`stats_${req.tenant._id}`);
     await cache.del(`cats_${req.tenant._id}`);
+    await cache.delPattern(`products_${req.tenant._id}_`);
 
     return res.json({ success: true, message: 'Product deleted successfully' });
   } catch (error) {

@@ -82,6 +82,11 @@ function calculateStackedDates(currentSub, plan) {
 exports.getSubscriptionOverview = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
+    const overviewCacheKey = `sub_overview_${tenantId}`;
+    const cachedOverview = await cache.get(overviewCacheKey);
+    if (cachedOverview) {
+      return res.json({ success: true, data: cachedOverview, fromCache: true });
+    }
 
     const [tenant, availablePlans, history, globalSetting, addOnPacks, rechargeHistory] = await Promise.all([
       Tenant.findById(tenantId)
@@ -231,6 +236,8 @@ exports.getSubscriptionOverview = async (req, res) => {
         createdAt: h.createdAt,
       })),
     };
+
+    await cache.set(overviewCacheKey, payload, 20);
 
     return res.json({
       success: true,

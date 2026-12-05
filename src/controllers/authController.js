@@ -2,6 +2,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Tenant = require('../models/Tenant');
+const { invalidateUserAuthCache, invalidateTenantAuthCache } = require('../middleware/auth');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
 
@@ -243,6 +244,10 @@ exports.updateProfile = async (req, res) => {
     }
 
     const updatedUser = await User.findById(user._id).select('-passwordHash');
+    await invalidateUserAuthCache(user._id);
+    if (tenant?._id) {
+      await invalidateTenantAuthCache(tenant._id, user._id);
+    }
 
     return res.json({
       success: true,

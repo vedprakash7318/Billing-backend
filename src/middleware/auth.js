@@ -1,8 +1,27 @@
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Tenant = require('../models/Tenant');
+const cache = require('../utils/cache');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
+const AUTH_CACHE_TTL = 20; // seconds
+
+async function invalidateUserAuthCache(userId) {
+  if (!userId) return;
+  await Promise.all([
+    cache.del(`auth_user_${userId}`),
+    cache.del(`auth_tenant_owner_${userId}`),
+  ]);
+}
+
+async function invalidateTenantAuthCache(tenantId, ownerId) {
+  if (tenantId) {
+    await cache.delPattern(`*${tenantId}*`);
+  }
+  if (ownerId) {
+    await cache.del(`auth_tenant_owner_${ownerId}`);
+  }
+}
 
 const verifyToken = async (req, res, next) => {
   try {
@@ -17,7 +36,14 @@ const verifyToken = async (req, res, next) => {
     }
 
     const decoded = jwt.verify(token, JWT_SECRET);
-    const user = await User.findById(decoded.userId).select('-passwordHash');
+    const userCacheKey = `auth_user_${decoded.userId}`;
+    let user = await cache.get(userCacheKey);
+    if (!user) {
+      user = await User.findById(decoded.userId).select('-passwordHash').lean();
+      if (user && !user.isDeleted && user.status !== 'SUSPENDED') {
+        await cache.set(userCacheKey, user, AUTH_CACHE_TTL);
+      }
+    }
     if (!user || user.isDeleted) {
       return res.status(401).json({ success: false, error: 'User not found or account deactivated' });
     }
@@ -65,22 +91,42 @@ const attachTenant = async (req, res, next) => {
 
     let tenant = null;
     if (req.user.role === 'STAFF' && req.user.tenant) {
-      tenant = await Tenant.findById(req.user.tenant).populate({
-        path: 'currentSubscription',
-        populate: { path: 'plan' },
-      });
+      const tKey = `auth_tenant_id_${req.user.tenant}`;
+      tenant = await cache.get(tKey);
+      if (!tenant) {
+        tenant = await Tenant.findById(req.user.tenant)
+          .populate({
+            path: 'currentSubscription',
+            populate: { path: 'plan' },
+          })
+          .lean();
+        if (tenant) await cache.set(tKey, tenant, AUTH_CACHE_TTL);
+      }
+    } else if (req.headers['x-tenant-id'] && req.user.role === 'SUPER_ADMIN') {
+      const overrideId = req.headers['x-tenant-id'];
+      const tKey = `auth_tenant_id_${overrideId}`;
+      tenant = await cache.get(tKey);
+      if (!tenant) {
+        tenant = await Tenant.findById(overrideId)
+          .populate({
+            path: 'currentSubscription',
+            populate: { path: 'plan' },
+          })
+          .lean();
+        if (tenant) await cache.set(tKey, tenant, AUTH_CACHE_TTL);
+      }
     } else {
-      tenant = await Tenant.findOne({ owner: req.user._id }).populate({
-        path: 'currentSubscription',
-        populate: { path: 'plan' },
-      });
-    }
-
-    if (!tenant && req.headers['x-tenant-id'] && req.user.role === 'SUPER_ADMIN') {
-      tenant = await Tenant.findById(req.headers['x-tenant-id']).populate({
-        path: 'currentSubscription',
-        populate: { path: 'plan' },
-      });
+      const ownerKey = `auth_tenant_owner_${req.user._id}`;
+      tenant = await cache.get(ownerKey);
+      if (!tenant) {
+        tenant = await Tenant.findOne({ owner: req.user._id })
+          .populate({
+            path: 'currentSubscription',
+            populate: { path: 'plan' },
+          })
+          .lean();
+        if (tenant) await cache.set(ownerKey, tenant, AUTH_CACHE_TTL);
+      }
     }
 
     if (!tenant) {
@@ -136,4 +182,6 @@ module.exports = {
   requireStoreOwner,
   attachTenant,
   requireActiveSubscription,
+  invalidateUserAuthCache,
+  invalidateTenantAuthCache,
 };

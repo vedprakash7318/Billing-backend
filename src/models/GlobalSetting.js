@@ -13,6 +13,16 @@ const globalSettingSchema = new mongoose.Schema(
       default: 'WhatsApp messaging is temporarily paused by Super Admin for maintenance.',
     },
     maintenanceMode: { type: Boolean, default: false },
+    appDownloadUrl: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    adminWebUrl: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     supportCategories: {
       type: [
         {

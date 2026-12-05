@@ -15,6 +15,15 @@ exports.getEmployees = async (req, res) => {
     const tenantId = req.tenant._id;
     const search = req.query.search ? req.query.search.trim() : '';
     const status = req.query.status;
+    const isUnfiltered = !search && (!status || status === 'ALL');
+    const empCacheKey = `employees_${tenantId}`;
+
+    if (isUnfiltered) {
+      const cached = await cache.get(empCacheKey);
+      if (cached) {
+        return res.json({ ...cached, fromCache: true });
+      }
+    }
 
     const filter = { tenant: tenantId, role: 'STAFF', isDeleted: { $ne: true } };
 
@@ -55,7 +64,7 @@ exports.getEmployees = async (req, res) => {
     const maxStaff = (plan && typeof plan.maxUsers === 'number') ? plan.maxUsers : -1;
     const isLimitReached = maxStaff > 0 && totalStaffCount >= maxStaff;
 
-    return res.json({
+    const payload = {
       success: true,
       data: employees.map((e) => ({ ...e, id: e._id })),
       total: employees.length,
@@ -65,7 +74,13 @@ exports.getEmployees = async (req, res) => {
         isLimitReached,
         planName: plan?.name || 'Current Plan',
       },
-    });
+    };
+
+    if (isUnfiltered) {
+      await cache.set(empCacheKey, payload, 45);
+    }
+
+    return res.json(payload);
   } catch (error) {
     console.error('getEmployees error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Error fetching employees' });
@@ -228,6 +243,7 @@ exports.createEmployee = async (req, res) => {
     const result = employee.toObject();
     delete result.passwordHash;
     await cache.del(`stats_${req.tenant._id}`);
+    await cache.del(`employees_${req.tenant._id}`);
 
     return res.status(201).json({
       success: true,
@@ -276,6 +292,9 @@ exports.updateEmployee = async (req, res) => {
 
     await employee.save();
 
+    await cache.del(`employees_${req.tenant._id}`);
+    await cache.del(`auth_user_${employee._id}`);
+
     const result = employee.toObject();
     delete result.passwordHash;
 
@@ -318,6 +337,8 @@ exports.deleteEmployee = async (req, res) => {
 
     await cache.del(`stats_${req.tenant._id}`);
     await cache.del(`stats_${req.tenant._id}_staff_${employee._id}`);
+    await cache.del(`employees_${req.tenant._id}`);
+    await cache.del(`auth_user_${employee._id}`);
 
     return res.json({
       success: true,

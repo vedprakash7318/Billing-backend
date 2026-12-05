@@ -12,6 +12,8 @@ exports.getGlobalSettings = async (req, res) => {
         smsDisabledNotice: 'SMS service is temporarily paused by Super Admin for maintenance.',
         whatsAppDisabledNotice: 'WhatsApp messaging is temporarily paused by Super Admin for maintenance.',
         maintenanceMode: false,
+        appDownloadUrl: process.env.APP_DOWNLOAD_URL || '',
+        adminWebUrl: process.env.ADMIN_WEB_URL || '',
       });
     }
     return res.json({
@@ -33,6 +35,8 @@ exports.updateGlobalSettings = async (req, res) => {
       smsDisabledNotice,
       whatsAppDisabledNotice,
       maintenanceMode,
+      appDownloadUrl,
+      adminWebUrl,
     } = req.body;
 
     let settings = await GlobalSetting.findOne();
@@ -45,6 +49,8 @@ exports.updateGlobalSettings = async (req, res) => {
     if (smsDisabledNotice !== undefined) settings.smsDisabledNotice = smsDisabledNotice;
     if (whatsAppDisabledNotice !== undefined) settings.whatsAppDisabledNotice = whatsAppDisabledNotice;
     if (maintenanceMode !== undefined) settings.maintenanceMode = Boolean(maintenanceMode);
+    if (appDownloadUrl !== undefined) settings.appDownloadUrl = String(appDownloadUrl).trim();
+    if (adminWebUrl !== undefined) settings.adminWebUrl = String(adminWebUrl).trim();
 
     await settings.save();
     await cache.flush();

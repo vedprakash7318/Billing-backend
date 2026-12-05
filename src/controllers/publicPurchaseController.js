@@ -1,0 +1,348 @@
+const crypto = require('crypto');
+const mongoose = require('mongoose');
+const Razorpay = require('razorpay');
+const Plan = require('../models/Plan');
+const User = require('../models/User');
+const Subscription = require('../models/Subscription');
+const GlobalSetting = require('../models/GlobalSetting');
+const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
+const { sendStoreActivationEmail } = require('../utils/emailService');
+
+function getRazorpayInstance() {
+  const keyId = process.env.RAZORPAY_KEY_ID;
+  const keySecret = process.env.RAZORPAY_KEY_SECRET;
+  if (!keyId || !keySecret) {
+    throw new Error('Razorpay payment gateway keys are not configured on server.');
+  }
+  return new Razorpay({ key_id: keyId, key_secret: keySecret });
+}
+
+function validateSignupInput(body) {
+  const { businessName, ownerName, email, phone, password, planId } = body || {};
+  if (!businessName || !businessName.trim()) return 'Business / Shop name is required';
+  if (!ownerName || !ownerName.trim()) return 'Owner name is required';
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) return 'Valid email address is required';
+  if (!phone || String(phone).replace(/\D/g, '').length < 10) return 'Valid 10-digit mobile number is required';
+  if (!password || String(password).length < 4) return 'Password must be at least 4 characters';
+  if (!planId || !mongoose.Types.ObjectId.isValid(planId)) return 'Please select a valid subscription plan';
+  return null;
+}
+
+async function resolveAppLinks() {
+  const settings = await GlobalSetting.findOne().lean();
+  const appDownloadUrl = (settings?.appDownloadUrl || process.env.APP_DOWNLOAD_URL || '').trim();
+  const adminWebUrl = (settings?.adminWebUrl || process.env.ADMIN_WEB_URL || '').trim();
+  return { appDownloadUrl, adminWebUrl };
+}
+
+// 1. PUBLIC: List active subscription plans & public app download links
+exports.getPublicPlans = async (req, res) => {
+  try {
+    const [plans, links] = await Promise.all([
+      Plan.find({ isActive: true }).sort({ sortOrder: 1, price: 1 }).lean(),
+      resolveAppLinks(),
+    ]);
+
+    return res.json({
+      success: true,
+      data: plans.map((p) => ({ ...p, id: p._id })),
+      razorpayKeyId: process.env.RAZORPAY_KEY_ID || '',
+      links,
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to load plans' });
+  }
+};
+
+// 2. PUBLIC: Pre-check store details & create Razorpay order for paid plan
+exports.createPurchaseOrder = async (req, res) => {
+  try {
+    const validationErr = validateSignupInput(req.body);
+    if (validationErr) {
+      return res.status(400).json({ success: false, error: validationErr });
+    }
+
+    const cleanEmail = req.body.email.toLowerCase().trim();
+    const existingUser = await User.findOne({ email: cleanEmail }).lean();
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        error: 'An account with this email already exists. Please use a different email or log in directly.',
+      });
+    }
+
+    const plan = await Plan.findOne({ _id: req.body.planId, isActive: true });
+    if (!plan) {
+      return res.status(404).json({ success: false, error: 'Selected plan is unavailable' });
+    }
+
+    const isFree = plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE' || Number(plan.price) <= 0;
+    if (isFree) {
+      return res.json({
+        success: true,
+        isFreePlan: true,
+        plan: { ...plan.toObject(), id: plan._id },
+      });
+    }
+
+    const razorpay = getRazorpayInstance();
+    const amountInPaise = Math.round(Number(plan.price) * 100);
+    const receipt = `pub_${Date.now().toString().slice(-10)}`;
+
+    const order = await razorpay.orders.create({
+      amount: amountInPaise,
+      currency: plan.currency || 'INR',
+      receipt,
+      notes: {
+        type: 'PUBLIC_STORE_SIGNUP',
+        planId: plan._id.toString(),
+        email: cleanEmail,
+        businessName: req.body.businessName.trim().slice(0, 60),
+      },
+    });
+
+    return res.json({
+      success: true,
+      isFreePlan: false,
+      orderId: order.id,
+      amount: order.amount,
+      currency: order.currency,
+      keyId: process.env.RAZORPAY_KEY_ID,
+      plan: { ...plan.toObject(), id: plan._id },
+    });
+  } catch (error) {
+    console.error('createPurchaseOrder error:', error);
+    return res.status(500).json({
+      success: false,
+      error: error.error?.description || error.message || 'Unable to initiate payment order',
+    });
+  }
+};
+
+// 3. PUBLIC: Verify Razorpay payment, activate Store Admin account, and send email with credentials & APK link
+exports.verifyAndActivatePurchase = async (req, res) => {
+  try {
+    const validationErr = validateSignupInput(req.body);
+    if (validationErr) {
+      return res.status(400).json({ success: false, error: validationErr });
+    }
+
+    const {
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      businessName,
+      ownerName,
+      email,
+      phone,
+      password,
+      address,
+      city,
+      state,
+      pincode,
+      gstin,
+      planId,
+    } = req.body;
+
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, error: 'Incomplete payment verification payload' });
+    }
+
+    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    if (!keySecret) {
+      return res.status(500).json({ success: false, error: 'Payment secret is not configured on server' });
+    }
+
+    const expectedSignature = crypto
+      .createHmac('sha256', keySecret)
+      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .digest('hex');
+
+    if (expectedSignature !== razorpay_signature) {
+      return res.status(400).json({ success: false, error: 'Payment signature verification failed' });
+    }
+
+    // Prevent duplicate activation if user refreshes or clicks twice with same payment ID
+    const existingSub = await Subscription.findOne({ transactionRef: razorpay_payment_id })
+      .populate('tenant')
+      .populate('plan')
+      .lean();
+
+    if (existingSub && existingSub.tenant) {
+      const links = await resolveAppLinks();
+      return res.json({
+        success: true,
+        message: 'Store is already activated for this payment!',
+        data: {
+          businessName: existingSub.tenant.businessName,
+          slug: existingSub.tenant.slug,
+          email: email.toLowerCase().trim(),
+          password,
+          planName: existingSub.plan?.name || 'Active Plan',
+          endDate: existingSub.endDate,
+          paymentRef: razorpay_payment_id,
+          amountPaid: existingSub.amountPaid,
+          links,
+          emailSent: true,
+        },
+      });
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
+    const existingUser = await User.findOne({ email: cleanEmail }).lean();
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        error: 'An account with this email already exists.',
+      });
+    }
+
+    const plan = await Plan.findById(planId);
+    if (!plan) {
+      return res.status(404).json({ success: false, error: 'Selected plan not found' });
+    }
+
+    const { tenant, subscription } = await provisionStoreAndSubscription({
+      businessName,
+      ownerName,
+      email: cleanEmail,
+      password,
+      phone,
+      address,
+      city,
+      state,
+      pincode,
+      gstin,
+      plan,
+      paymentStatus: 'PAID',
+      paymentMethod: 'RAZORPAY',
+      amountPaid: plan.price,
+      transactionRef: razorpay_payment_id,
+      notes: `Self-serve Website Purchase (Order: ${razorpay_order_id}, Payment: ${razorpay_payment_id})`,
+      performedBy: cleanEmail,
+    });
+
+    const links = await resolveAppLinks();
+    const emailResult = await sendStoreActivationEmail({
+      toEmail: cleanEmail,
+      ownerName: ownerName.trim(),
+      businessName: tenant.businessName,
+      password,
+      planName: plan.name,
+      endDate: subscription.endDate,
+      amountPaid: plan.price,
+      paymentRef: razorpay_payment_id,
+      appDownloadUrl: links.appDownloadUrl,
+      adminWebUrl: links.adminWebUrl,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: emailResult.sent
+        ? 'Payment verified! Store activated & credentials emailed to you.'
+        : 'Payment verified & Store activated! Save your credentials below.',
+      data: {
+        businessName: tenant.businessName,
+        slug: tenant.slug,
+        email: cleanEmail,
+        password,
+        planName: plan.name,
+        endDate: subscription.endDate,
+        paymentRef: razorpay_payment_id,
+        amountPaid: plan.price,
+        links,
+        emailSent: emailResult.sent,
+        emailReason: emailResult.reason || null,
+      },
+    });
+  } catch (error) {
+    console.error('verifyAndActivatePurchase error:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Activation failed' });
+  }
+};
+
+// 4. PUBLIC: Activate Free Trial / Zero-price Plan & send credentials email
+exports.activateFreePurchase = async (req, res) => {
+  try {
+    const validationErr = validateSignupInput(req.body);
+    if (validationErr) {
+      return res.status(400).json({ success: false, error: validationErr });
+    }
+
+    const cleanEmail = req.body.email.toLowerCase().trim();
+    const existingUser = await User.findOne({ email: cleanEmail }).lean();
+    if (existingUser) {
+      return res.status(409).json({
+        success: false,
+        error: 'An account with this email already exists. Please login instead.',
+      });
+    }
+
+    const plan = await Plan.findOne({ _id: req.body.planId, isActive: true });
+    if (!plan) {
+      return res.status(404).json({ success: false, error: 'Selected plan is unavailable' });
+    }
+
+    const isFree = plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE' || Number(plan.price) <= 0;
+    if (!isFree) {
+      return res.status(400).json({ success: false, error: 'Paid plans require Razorpay checkout verification' });
+    }
+
+    const { businessName, ownerName, phone, password, address, city, state, pincode, gstin } = req.body;
+    const { tenant, subscription } = await provisionStoreAndSubscription({
+      businessName,
+      ownerName,
+      email: cleanEmail,
+      password,
+      phone,
+      address,
+      city,
+      state,
+      pincode,
+      gstin,
+      plan,
+      paymentStatus: 'FREE',
+      paymentMethod: 'FREE',
+      amountPaid: 0,
+      notes: `Self-serve Website Free Activation (${plan.name})`,
+      performedBy: cleanEmail,
+    });
+
+    const links = await resolveAppLinks();
+    const emailResult = await sendStoreActivationEmail({
+      toEmail: cleanEmail,
+      ownerName: ownerName.trim(),
+      businessName: tenant.businessName,
+      password,
+      planName: plan.name,
+      endDate: subscription.endDate,
+      amountPaid: 0,
+      paymentRef: 'FREE_TRIAL',
+      appDownloadUrl: links.appDownloadUrl,
+      adminWebUrl: links.adminWebUrl,
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: emailResult.sent
+        ? 'Store activated! Your credentials & app link have been sent to your email.'
+        : 'Store activated! Your login credentials are ready below.',
+      data: {
+        businessName: tenant.businessName,
+        slug: tenant.slug,
+        email: cleanEmail,
+        password,
+        planName: plan.name,
+        endDate: subscription.endDate,
+        paymentRef: 'FREE_TRIAL',
+        amountPaid: 0,
+        links,
+        emailSent: emailResult.sent,
+        emailReason: emailResult.reason || null,
+      },
+    });
+  } catch (error) {
+    console.error('activateFreePurchase error:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Activation failed' });
+  }
+};

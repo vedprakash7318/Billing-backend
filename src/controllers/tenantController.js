@@ -9,6 +9,7 @@ const AddOnOrder = require('../models/AddOnOrder');
 const cache = require('../utils/cache');
 const { calculateSubscriptionDates } = require('../utils/duration');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
+const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -189,93 +190,26 @@ exports.createTenant = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Selected plan not found' });
     }
 
-    let slug = businessName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)+/g, '');
-    if (!slug) slug = 'shop-' + Date.now();
-    const existingSlug = await Tenant.findOne({ slug });
-    if (existingSlug) {
-      slug = `${slug}-${Date.now().toString().slice(-4)}`;
-    }
-
-    // Dynamic duration calculation
-    let dates;
-    if (customDurationDays && Number(customDurationDays) > 0) {
-      dates = calculateSubscriptionDates('CUSTOM_DAYS', Number(customDurationDays), customStartDate);
-    } else {
-      dates = calculateSubscriptionDates(plan.durationType, plan.durationValue, customStartDate);
-    }
-
-    const initialStatus = plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE';
-    const passwordHash = await bcrypt.hash(password, 10);
-
-    // 1. Create Admin User
-    const user = await User.create({
-      name: ownerName.trim(),
-      email: cleanEmail,
-      passwordHash,
-      role: 'ADMIN',
-      phone: phone ? phone.trim() : null,
-      status: 'ACTIVE',
+    const { tenant } = await provisionStoreAndSubscription({
+      businessName,
+      ownerName,
+      email,
+      password,
+      phone,
+      address,
+      city,
+      state,
+      pincode,
+      gstin,
+      plan,
+      customDurationDays,
+      customStartDate,
+      paymentStatus,
+      paymentMethod,
+      amountPaid,
+      notes,
+      performedBy: req.user?.email || 'admin@saasbilling.com',
     });
-
-    // Calculate initial SMS and WhatsApp quotas from assigned plan
-    const initialSmsQuota = (plan.freeSmsQuota && plan.freeSmsQuota > 0) ? Number(plan.freeSmsQuota) : 0;
-    const initialWhatsAppQuota = (plan.freeWhatsAppQuota && plan.freeWhatsAppQuota > 0) ? Number(plan.freeWhatsAppQuota) : 0;
-
-    // 2. Create Tenant
-    const tenant = await Tenant.create({
-      businessName: businessName.trim(),
-      slug,
-      owner: user._id,
-      phone: phone ? phone.trim() : null,
-      email: cleanEmail,
-      address: address ? address.trim() : null,
-      city: city ? city.trim() : null,
-      state: state ? state.trim() : null,
-      pincode: pincode ? pincode.trim() : null,
-      gstin: gstin ? gstin.trim().toUpperCase() : null,
-      status: initialStatus,
-      smsPlanBalance: initialSmsQuota,
-      smsBoosterBalance: 0,
-      smsBalance: initialSmsQuota,
-      smsTotalCredited: initialSmsQuota,
-      whatsAppPlanBalance: initialWhatsAppQuota,
-      whatsAppBoosterBalance: 0,
-      whatsAppBalance: initialWhatsAppQuota,
-      whatsAppTotalCredited: initialWhatsAppQuota,
-    });
-
-    // 3. Create Subscription
-    const subscription = await Subscription.create({
-      tenant: tenant._id,
-      plan: plan._id,
-      startDate: dates.startDate,
-      endDate: dates.endDate,
-      status: initialStatus,
-      paymentStatus: plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE' ? 'FREE' : paymentStatus,
-      amountPaid: (amountPaid !== undefined && amountPaid !== null && amountPaid !== '') ? Number(amountPaid) : plan.price,
-      paymentMethod: paymentMethod || 'MANUAL',
-      notes: notes ? notes.trim() : `Subscribed to ${plan.name}`,
-    });
-
-    // Link subscription
-    tenant.currentSubscription = subscription._id;
-    // Mark trial as used if plan is FREE_TRIAL or FREE
-    if (plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE') {
-      tenant.hasUsedTrial = true;
-    }
-    await tenant.save();
-
-    try {
-      await AuditLog.create({
-        action: 'CREATE_TENANT',
-        entity: 'Tenant',
-        entityId: tenant._id.toString(),
-        details: { businessName: tenant.businessName, plan: plan.name, email: cleanEmail },
-        performedBy: req.user?.email || 'admin@saasbilling.com',
-      });
-    } catch (auditErr) {
-      console.warn('AuditLog create warning:', auditErr.message);
-    }
 
     return res.status(201).json({
       success: true,

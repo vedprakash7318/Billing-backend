@@ -101,9 +101,13 @@ const cache = {
       }
     } catch {}
 
-    // In-memory pattern delete
+    // In-memory pattern delete (supports leading/trailing '*' wildcards or plain prefix)
+    const raw = String(prefix || '');
+    const clean = raw.replace(/\*/g, '');
+    if (!clean) return;
+    const isContains = raw.startsWith('*') || raw.endsWith('*');
     for (const k of memoryStore.keys()) {
-      if (k.startsWith(prefix)) {
+      if (isContains ? k.includes(clean) : k.startsWith(clean)) {
         memoryStore.delete(k);
       }
     }
