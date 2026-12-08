@@ -1,21 +1,12 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const Razorpay = require('razorpay');
 const Plan = require('../models/Plan');
 const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const GlobalSetting = require('../models/GlobalSetting');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail } = require('../utils/emailService');
-
-function getRazorpayInstance() {
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
-  if (!keyId || !keySecret) {
-    throw new Error('Razorpay payment gateway keys are not configured on server.');
-  }
-  return new Razorpay({ key_id: keyId, key_secret: keySecret });
-}
+const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 
 function validateSignupInput(body) {
   const { businessName, ownerName, email, phone, password, planId } = body || {};
@@ -38,15 +29,16 @@ async function resolveAppLinks() {
 // 1. PUBLIC: List active subscription plans & public app download links
 exports.getPublicPlans = async (req, res) => {
   try {
-    const [plans, links] = await Promise.all([
+    const [plans, links, rzpCreds] = await Promise.all([
       Plan.find({ isActive: true }).sort({ sortOrder: 1, price: 1 }).lean(),
       resolveAppLinks(),
+      resolveRazorpayCredentials(),
     ]);
 
     return res.json({
       success: true,
       data: plans.map((p) => ({ ...p, id: p._id })),
-      razorpayKeyId: process.env.RAZORPAY_KEY_ID || '',
+      razorpayKeyId: rzpCreds.keyId || '',
       links,
     });
   } catch (error) {
@@ -85,7 +77,7 @@ exports.createPurchaseOrder = async (req, res) => {
       });
     }
 
-    const razorpay = getRazorpayInstance();
+    const { client: razorpay, keyId } = await getRazorpayClientAndCreds();
     const amountInPaise = Math.round(Number(plan.price) * 100);
     const receipt = `pub_${Date.now().toString().slice(-10)}`;
 
@@ -107,7 +99,7 @@ exports.createPurchaseOrder = async (req, res) => {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId: process.env.RAZORPAY_KEY_ID,
+      keyId,
       plan: { ...plan.toObject(), id: plan._id },
     });
   } catch (error) {
@@ -148,7 +140,7 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       return res.status(400).json({ success: false, error: 'Incomplete payment verification payload' });
     }
 
-    const keySecret = process.env.RAZORPAY_KEY_SECRET;
+    const { keySecret } = await resolveRazorpayCredentials();
     if (!keySecret) {
       return res.status(500).json({ success: false, error: 'Payment secret is not configured on server' });
     }

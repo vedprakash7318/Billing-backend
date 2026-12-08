@@ -9,6 +9,7 @@ const { calculateSubscriptionDates } = require('./duration');
 
 /**
  * Provision a new Store Tenant, Store Admin User, Subscription, default BillSetting & PaymentModes.
+ * Rolls back partial records if any step fails so retries with the same email are never blocked.
  */
 async function provisionStoreAndSubscription({
   businessName,
@@ -57,92 +58,109 @@ async function provisionStoreAndSubscription({
   const initialStatus = plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE';
   const passwordHash = await bcrypt.hash(password, 10);
 
-  const user = await User.create({
-    name: cleanOwner,
-    email: cleanEmail,
-    passwordHash,
-    role: 'ADMIN',
-    phone: phone ? phone.trim() : null,
-    status: 'ACTIVE',
-  });
+  let createdUser = null;
+  let createdTenant = null;
+  let createdSub = null;
 
-  const initialSmsQuota = plan.freeSmsQuota && plan.freeSmsQuota > 0 ? Number(plan.freeSmsQuota) : 0;
-  const initialWhatsAppQuota =
-    plan.freeWhatsAppQuota && plan.freeWhatsAppQuota > 0 ? Number(plan.freeWhatsAppQuota) : 0;
+  try {
+    createdUser = await User.create({
+      name: cleanOwner,
+      email: cleanEmail,
+      passwordHash,
+      role: 'ADMIN',
+      phone: phone ? phone.trim() : null,
+      status: 'ACTIVE',
+    });
 
-  const tenant = await Tenant.create({
-    businessName: cleanBusiness,
-    slug,
-    owner: user._id,
-    phone: phone ? phone.trim() : null,
-    email: cleanEmail,
-    address: address ? address.trim() : null,
-    city: city ? city.trim() : null,
-    state: state ? state.trim() : null,
-    pincode: pincode ? pincode.trim() : null,
-    gstin: gstin ? gstin.trim().toUpperCase() : null,
-    status: initialStatus,
-    smsPlanBalance: initialSmsQuota,
-    smsBoosterBalance: 0,
-    smsBalance: initialSmsQuota,
-    smsTotalCredited: initialSmsQuota,
-    whatsAppPlanBalance: initialWhatsAppQuota,
-    whatsAppBoosterBalance: 0,
-    whatsAppBalance: initialWhatsAppQuota,
-    whatsAppTotalCredited: initialWhatsAppQuota,
-  });
+    const initialSmsQuota = plan.freeSmsQuota && plan.freeSmsQuota > 0 ? Number(plan.freeSmsQuota) : 0;
+    const initialWhatsAppQuota =
+      plan.freeWhatsAppQuota && plan.freeWhatsAppQuota > 0 ? Number(plan.freeWhatsAppQuota) : 0;
 
-  const resolvedAmount =
-    amountPaid !== undefined && amountPaid !== null && amountPaid !== ''
-      ? Number(amountPaid)
-      : Number(plan.price) || 0;
-
-  const subscription = await Subscription.create({
-    tenant: tenant._id,
-    plan: plan._id,
-    startDate: dates.startDate,
-    endDate: dates.endDate,
-    status: initialStatus,
-    paymentStatus: isFreePlan ? 'FREE' : paymentStatus,
-    amountPaid: resolvedAmount,
-    planDays: dates.durationDays,
-    paymentMethod: paymentMethod || 'MANUAL',
-    transactionRef: transactionRef || undefined,
-    notes: notes ? notes.trim() : `Subscribed to ${plan.name}`,
-  });
-
-  tenant.currentSubscription = subscription._id;
-  if (plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE') {
-    tenant.hasUsedTrial = true;
-  }
-  await tenant.save();
-
-  // Initialize default BillSetting & default PaymentModes for immediate POS readiness
-  const fullAddress = [address, city, state, pincode].filter((x) => x && x.trim()).join(', ');
-  await Promise.all([
-    BillSetting.create({
-      tenant: tenant._id,
-      headerTitle: 'TAX INVOICE',
+    createdTenant = await Tenant.create({
       businessName: cleanBusiness,
-      phone: phone ? phone.trim() : '',
-      address: fullAddress,
-      gstin: gstin ? gstin.trim().toUpperCase() : '',
-    }).catch(() => {}),
-    PaymentMode.insertMany([
-      { tenant: tenant._id, name: 'Cash', code: 'CASH', icon: 'Banknote', color: 'text-emerald-600', isActive: true, isDefault: true, sortOrder: 1 },
-      { tenant: tenant._id, name: 'UPI', code: 'UPI', icon: 'QrCode', color: 'text-purple-600', isActive: true, isDefault: false, sortOrder: 2 },
-      { tenant: tenant._id, name: 'Card', code: 'CARD', icon: 'CreditCard', color: 'text-blue-600', isActive: true, isDefault: false, sortOrder: 3 },
-    ]).catch(() => {}),
-    AuditLog.create({
-      action: 'CREATE_TENANT',
-      entity: 'Tenant',
-      entityId: tenant._id.toString(),
-      details: { businessName: tenant.businessName, plan: plan.name, email: cleanEmail, paymentMethod },
-      performedBy,
-    }).catch(() => {}),
-  ]);
+      slug,
+      owner: createdUser._id,
+      phone: phone ? phone.trim() : null,
+      email: cleanEmail,
+      address: address ? address.trim() : null,
+      city: city ? city.trim() : null,
+      state: state ? state.trim() : null,
+      pincode: pincode ? pincode.trim() : null,
+      gstin: gstin ? gstin.trim().toUpperCase() : null,
+      status: initialStatus,
+      smsPlanBalance: initialSmsQuota,
+      smsBoosterBalance: 0,
+      smsBalance: initialSmsQuota,
+      smsTotalCredited: initialSmsQuota,
+      whatsAppPlanBalance: initialWhatsAppQuota,
+      whatsAppBoosterBalance: 0,
+      whatsAppBalance: initialWhatsAppQuota,
+      whatsAppTotalCredited: initialWhatsAppQuota,
+    });
 
-  return { user, tenant, subscription, dates };
+    const resolvedAmount =
+      amountPaid !== undefined && amountPaid !== null && amountPaid !== ''
+        ? Number(amountPaid)
+        : Number(plan.price) || 0;
+
+    createdSub = await Subscription.create({
+      tenant: createdTenant._id,
+      plan: plan._id,
+      startDate: dates.startDate,
+      endDate: dates.endDate,
+      status: initialStatus,
+      paymentStatus: isFreePlan ? 'FREE' : paymentStatus,
+      amountPaid: resolvedAmount,
+      planDays: dates.durationDays,
+      paymentMethod: paymentMethod || (isFreePlan ? 'FREE' : 'MANUAL'),
+      transactionRef: transactionRef || undefined,
+      notes: notes ? notes.trim() : `Subscribed to ${plan.name}`,
+    });
+
+    createdTenant.currentSubscription = createdSub._id;
+    if (plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE') {
+      createdTenant.hasUsedTrial = true;
+    }
+    await createdTenant.save();
+
+    const fullAddress = [address, city, state, pincode].filter((x) => x && x.trim()).join(', ');
+    await Promise.all([
+      BillSetting.create({
+        tenant: createdTenant._id,
+        headerTitle: 'TAX INVOICE',
+        businessName: cleanBusiness,
+        phone: phone ? phone.trim() : '',
+        address: fullAddress,
+        gstin: gstin ? gstin.trim().toUpperCase() : '',
+      }).catch(() => {}),
+      PaymentMode.insertMany([
+        { tenant: createdTenant._id, name: 'Cash', code: 'CASH', icon: 'Banknote', color: 'text-emerald-600', isActive: true, isDefault: true, sortOrder: 1 },
+        { tenant: createdTenant._id, name: 'UPI', code: 'UPI', icon: 'QrCode', color: 'text-purple-600', isActive: true, isDefault: false, sortOrder: 2 },
+        { tenant: createdTenant._id, name: 'Card', code: 'CARD', icon: 'CreditCard', color: 'text-blue-600', isActive: true, isDefault: false, sortOrder: 3 },
+      ]).catch(() => {}),
+      AuditLog.create({
+        action: 'CREATE_TENANT',
+        entity: 'Tenant',
+        entityId: createdTenant._id.toString(),
+        details: { businessName: createdTenant.businessName, plan: plan.name, email: cleanEmail, paymentMethod },
+        performedBy,
+      }).catch(() => {}),
+    ]);
+
+    return { user: createdUser, tenant: createdTenant, subscription: createdSub, dates };
+  } catch (err) {
+    // Atomic cleanup on failure so partial user/tenant never blocks retries
+    if (createdSub?._id) await Subscription.deleteOne({ _id: createdSub._id }).catch(() => {});
+    if (createdTenant?._id) {
+      await Promise.all([
+        BillSetting.deleteOne({ tenant: createdTenant._id }).catch(() => {}),
+        PaymentMode.deleteMany({ tenant: createdTenant._id }).catch(() => {}),
+        Tenant.deleteOne({ _id: createdTenant._id }).catch(() => {}),
+      ]);
+    }
+    if (createdUser?._id) await User.deleteOne({ _id: createdUser._id }).catch(() => {});
+    throw err;
+  }
 }
 
 module.exports = { provisionStoreAndSubscription };

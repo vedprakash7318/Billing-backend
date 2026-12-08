@@ -1,6 +1,5 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
-const Razorpay = require('razorpay');
 const Tenant = require('../models/Tenant');
 const Plan = require('../models/Plan');
 const Subscription = require('../models/Subscription');
@@ -9,21 +8,8 @@ const AddOnPack = require('../models/AddOnPack');
 const AddOnOrder = require('../models/AddOnOrder');
 const cache = require('../utils/cache');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
-
-// Initialize Razorpay client helper
-function getRazorpayInstance() {
-  const keyId = process.env.RAZORPAY_KEY_ID;
-  const keySecret = process.env.RAZORPAY_KEY_SECRET;
-
-  if (!keyId || !keySecret) {
-    throw new Error('Razorpay keys not configured on server. Please check RAZORPAY_KEY_ID & RAZORPAY_KEY_SECRET');
-  }
-
-  return new Razorpay({
-    key_id: keyId,
-    key_secret: keySecret,
-  });
-}
+const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
+const { invalidateTenantAuthCache } = require('../middleware/auth');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -186,7 +172,7 @@ exports.getSubscriptionOverview = async (req, res) => {
         authorizedAt: tenant?.autoPayAuthorizedAt || null,
         failureReason: tenant?.autoPayFailureReason || null,
       },
-      razorpayKeyId: process.env.RAZORPAY_KEY_ID || '',
+      razorpayKeyId: (await resolveRazorpayCredentials()).keyId || '',
       quotas: {
         smsBalance: tenant?.smsBalance || 0,
         smsPlanBalance: tenant?.smsPlanBalance || 0,
@@ -286,7 +272,7 @@ exports.createRazorpayOrder = async (req, res) => {
     }
 
     // Initialize Razorpay
-    const razorpay = getRazorpayInstance();
+    const { client: razorpay, keyId } = await getRazorpayClientAndCreds();
     const amountInPaise = Math.round(plan.price * 100);
 
     const options = {
@@ -308,7 +294,7 @@ exports.createRazorpayOrder = async (req, res) => {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId: process.env.RAZORPAY_KEY_ID,
+      keyId,
       plan: {
         id: plan._id,
         name: plan.name,
@@ -345,8 +331,12 @@ exports.verifyRazorpayPayment = async (req, res) => {
     }
 
     // Verify HMAC SHA256 Signature
+    const { keySecret } = await resolveRazorpayCredentials();
+    if (!keySecret) {
+      return res.status(500).json({ success: false, error: 'Razorpay secret not configured on server' });
+    }
     const expectedSignature = crypto
-      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .createHmac('sha256', keySecret)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest('hex');
 
@@ -354,6 +344,25 @@ exports.verifyRazorpayPayment = async (req, res) => {
       return res.status(400).json({
         success: false,
         error: 'Razorpay payment signature verification failed. Transaction rejected.',
+      });
+    }
+
+    // Idempotency guard: if already processed this payment ID, return success cleanly
+    const existingPaidSub = await Subscription.findOne({ tenant: tenantId, transactionRef: razorpay_payment_id })
+      .populate('plan')
+      .lean();
+    if (existingPaidSub) {
+      return res.json({
+        success: true,
+        message: `Plan "${existingPaidSub.plan?.name || 'Active Plan'}" is already activated.`,
+        data: {
+          subscriptionId: existingPaidSub._id,
+          planName: existingPaidSub.plan?.name || 'Active Plan',
+          startDate: existingPaidSub.startDate,
+          endDate: existingPaidSub.endDate,
+          paymentId: razorpay_payment_id,
+          status: 'ACTIVE',
+        },
       });
     }
 
@@ -402,9 +411,10 @@ exports.verifyRazorpayPayment = async (req, res) => {
     // Credit plan's SMS & WhatsApp quotas (Preserving non-expiring booster quota!)
     await applyPlanQuota(tenantId, plan);
 
-    // Invalidate caches
+    // Invalidate caches (including auth_tenant_* and dashboard stats!)
     await cache.del(`sub_overview_${tenantId}`);
-    await cache.delPattern(`tenant_${tenantId}`);
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, tenant.owner);
 
     return res.json({
       success: true,
@@ -503,9 +513,10 @@ exports.activateFreePlan = async (req, res) => {
     // Credit plan's SMS & WhatsApp quotas (Preserving non-expiring booster quota!)
     await applyPlanQuota(tenantId, plan);
 
-    // Invalidate caches
+    // Invalidate caches (including auth_tenant_* and dashboard stats!)
     await cache.del(`sub_overview_${tenantId}`);
-    await cache.delPattern(`tenant_${tenantId}`);
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, tenant.owner);
 
     return res.json({
       success: true,
@@ -562,7 +573,7 @@ exports.createAddOnOrder = async (req, res) => {
       });
     }
 
-    const razorpay = getRazorpayInstance();
+    const { client: razorpay, keyId } = await getRazorpayClientAndCreds();
     const amountInPaise = Math.round(pack.price * 100);
 
     const options = {
@@ -585,7 +596,7 @@ exports.createAddOnOrder = async (req, res) => {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId: process.env.RAZORPAY_KEY_ID,
+      keyId,
       pack: {
         id: pack._id,
         title: pack.title,
@@ -618,7 +629,10 @@ exports.verifyAddOnPayment = async (req, res) => {
       });
     }
 
-    const razorpaySecret = process.env.RAZORPAY_KEY_SECRET;
+    const { keySecret: razorpaySecret } = await resolveRazorpayCredentials();
+    if (!razorpaySecret) {
+      return res.status(500).json({ success: false, error: 'Razorpay secret not configured on server' });
+    }
     const bodyStr = `${razorpay_order_id}|${razorpay_payment_id}`;
     const expectedSignature = crypto
       .createHmac('sha256', razorpaySecret)
@@ -656,6 +670,9 @@ exports.verifyAddOnPayment = async (req, res) => {
 
     // Credit booster quota to tenant (LIFETIME validity, never expires with main plan)
     const updatedTenant = await creditBoosterQuota(tenantId, pack.type, pack.credits);
+    await cache.del(`sub_overview_${tenantId}`);
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, tenant.owner);
 
     return res.json({
       success: true,
@@ -722,7 +739,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
     });
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
 
-    const razorpay = getRazorpayInstance();
+    const { client: razorpay, keyId } = await getRazorpayClientAndCreds();
     const currentSub = tenant.currentSubscription;
     const plan = currentSub?.plan;
 
@@ -749,7 +766,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
       orderId: order.id,
       amount: order.amount,
       currency: order.currency,
-      keyId: process.env.RAZORPAY_KEY_ID,
+      keyId,
       store: {
         name: tenant.businessName,
         email: tenant.email || req.user.email,
@@ -783,8 +800,12 @@ exports.verifyAutoPayMandate = async (req, res) => {
     }
 
     // Verify HMAC SHA256 Signature
+    const { keySecret } = await resolveRazorpayCredentials();
+    if (!keySecret) {
+      return res.status(500).json({ success: false, error: 'Razorpay secret not configured on server' });
+    }
     const expectedSignature = crypto
-      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET)
+      .createHmac('sha256', keySecret)
       .update(`${razorpay_order_id}|${razorpay_payment_id}`)
       .digest('hex');
 

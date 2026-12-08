@@ -21,7 +21,7 @@ const subscriptionSchema = new mongoose.Schema(
     planDays: { type: Number, default: 0 },
     paymentMethod: {
       type: String,
-      enum: ['UPI', 'CASH', 'BANK_TRANSFER', 'ONLINE', 'MANUAL'],
+      enum: ['UPI', 'CASH', 'CARD', 'BANK_TRANSFER', 'ONLINE', 'RAZORPAY', 'FREE', 'MANUAL'],
       default: 'MANUAL',
     },
     isAutoPayEnabled: { type: Boolean, default: false },

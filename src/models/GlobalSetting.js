@@ -23,6 +23,16 @@ const globalSettingSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    razorpayKeyId: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    razorpayKeySecret: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     supportCategories: {
       type: [
         {

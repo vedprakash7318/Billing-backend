@@ -1,6 +1,16 @@
 const GlobalSetting = require('../models/GlobalSetting');
 const cache = require('../utils/cache');
 
+function serializeSettingsForSuperAdmin(settings) {
+  const obj = settings.toObject ? settings.toObject() : { ...settings };
+  const hasRazorpaySecret = Boolean(obj.razorpayKeySecret && obj.razorpayKeySecret.trim());
+  delete obj.razorpayKeySecret;
+  return {
+    ...obj,
+    hasRazorpaySecret,
+  };
+}
+
 // GET Global Settings (fetch or init)
 exports.getGlobalSettings = async (req, res) => {
   try {
@@ -18,7 +28,7 @@ exports.getGlobalSettings = async (req, res) => {
     }
     return res.json({
       success: true,
-      data: settings,
+      data: serializeSettingsForSuperAdmin(settings),
     });
   } catch (error) {
     console.error('getGlobalSettings error:', error);
@@ -37,6 +47,8 @@ exports.updateGlobalSettings = async (req, res) => {
       maintenanceMode,
       appDownloadUrl,
       adminWebUrl,
+      razorpayKeyId,
+      razorpayKeySecret,
     } = req.body;
 
     let settings = await GlobalSetting.findOne();
@@ -51,6 +63,10 @@ exports.updateGlobalSettings = async (req, res) => {
     if (maintenanceMode !== undefined) settings.maintenanceMode = Boolean(maintenanceMode);
     if (appDownloadUrl !== undefined) settings.appDownloadUrl = String(appDownloadUrl).trim();
     if (adminWebUrl !== undefined) settings.adminWebUrl = String(adminWebUrl).trim();
+    if (razorpayKeyId !== undefined) settings.razorpayKeyId = String(razorpayKeyId).trim();
+    if (razorpayKeySecret !== undefined && String(razorpayKeySecret).trim()) {
+      settings.razorpayKeySecret = String(razorpayKeySecret).trim();
+    }
 
     await settings.save();
     await cache.flush();
@@ -58,7 +74,7 @@ exports.updateGlobalSettings = async (req, res) => {
     return res.json({
       success: true,
       message: 'Global settings updated successfully',
-      data: settings,
+      data: serializeSettingsForSuperAdmin(settings),
     });
   } catch (error) {
     console.error('updateGlobalSettings error:', error);
