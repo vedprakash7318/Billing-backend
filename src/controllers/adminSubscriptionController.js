@@ -714,15 +714,8 @@ exports.toggleAutoPay = async (req, res) => {
 
     await tenant.save();
     await cache.del(`sub_overview_${tenantId}`);
-    await cache.delPattern(`*${tenantId}*`);
-
-    return res.json({
-      success: true,
-      message: nextVal
-        ? '⚡ AutoPay enabled! Subscription will auto-renew upon expiry.'
-        : 'AutoPay disabled. Manual renewal will be required on expiry.',
-      data: { isAutoPayEnabled: nextVal, autoPayStatus: tenant.autoPayStatus },
-    });
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, tenant.owner);
   } catch (error) {
     console.error('toggleAutoPay error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to toggle AutoPay' });
@@ -835,17 +828,23 @@ exports.verifyAutoPayMandate = async (req, res) => {
 
     await tenant.save();
     await cache.del(`sub_overview_${tenantId}`);
-    await cache.delPattern(`*${tenantId}*`);
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, tenant.owner);
 
     return res.json({
       success: true,
-      message: '🎉 Google Pay / UPI AutoPay mandate authorized successfully! Subscriptions will auto-debit on expiry date.',
+      message: 'Google Pay / UPI AutoPay mandate authorized successfully! Subscriptions will auto-renew when payment is received.',
       data: {
+        isEnabled: true,
         isAutoPayEnabled: true,
+        status: 'ACTIVE',
         autoPayStatus: 'ACTIVE',
+        mandateId: razorpay_payment_id,
         autoPayMandateId: razorpay_payment_id,
+        method: tenant.autoPayMethod,
         autoPayMethod: tenant.autoPayMethod,
         authorizedAt: tenant.autoPayAuthorizedAt,
+        failureReason: null,
       },
     });
   } catch (error) {
@@ -876,14 +875,21 @@ exports.cancelAutoPay = async (req, res) => {
 
     await tenant.save();
     await cache.del(`sub_overview_${tenantId}`);
-    await cache.delPattern(`*${tenantId}*`);
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, tenant.owner);
 
     return res.json({
       success: true,
       message: 'UPI AutoPay mandate cancelled. Your store subscription will not auto-renew; manual renewal will be required on expiry.',
       data: {
+        isEnabled: false,
         isAutoPayEnabled: false,
+        status: 'CANCELLED',
         autoPayStatus: 'CANCELLED',
+        mandateId: tenant.autoPayMandateId || null,
+        method: tenant.autoPayMethod || 'UPI',
+        authorizedAt: tenant.autoPayAuthorizedAt || null,
+        failureReason: tenant.autoPayFailureReason,
       },
     });
   } catch (error) {
