@@ -10,6 +10,7 @@ const cache = require('../utils/cache');
 const { calculateSubscriptionDates } = require('../utils/duration');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
+const { sendStoreActivationEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -190,7 +191,7 @@ exports.createTenant = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Selected plan not found' });
     }
 
-    const { tenant } = await provisionStoreAndSubscription({
+    const { tenant, subscription } = await provisionStoreAndSubscription({
       businessName,
       ownerName,
       email,
@@ -210,6 +211,17 @@ exports.createTenant = async (req, res) => {
       notes,
       performedBy: req.user?.email || 'admin@saasbilling.com',
     });
+
+    sendStoreActivationEmail({
+      toEmail: email.toLowerCase().trim(),
+      ownerName: ownerName.trim(),
+      businessName: tenant.businessName,
+      password,
+      planName: plan.name,
+      endDate: subscription.endDate,
+      amountPaid: subscription.amountPaid,
+      paymentRef: `ONBOARD_${subscription._id.toString().slice(-6).toUpperCase()}`,
+    }).catch(() => {});
 
     return res.status(201).json({
       success: true,
@@ -299,6 +311,21 @@ exports.extendSubscription = async (req, res) => {
       });
     } catch (auditErr) {
       console.warn('AuditLog extend warning:', auditErr.message);
+    }
+
+    if (tenant.email) {
+      sendSubscriptionEventEmail({
+        toEmail: tenant.email,
+        ownerName: tenant.businessName,
+        businessName: tenant.businessName,
+        eventTitle: 'Subscription Extended by Super Admin',
+        summaryText: `Aapke store "${tenant.businessName}" ka "${plan.name}" subscription Super Admin dwara extend/activate kiya gaya hai.`,
+        planName: plan.name,
+        amountPaid: newSub.amountPaid,
+        endDate: dates.endDate,
+        paymentMethod: newSub.paymentMethod,
+        notifySuperAdmin: false,
+      }).catch(() => {});
     }
 
     return res.json({
@@ -428,7 +455,21 @@ exports.grantBooster = async (req, res) => {
         details: { businessName: tenant.businessName, type, credits: numCredits, note },
         performedBy: req.user?.email || 'superadmin@billing.com',
       });
-    } catch (_) {}
+    } catch (e) {}
+
+    if (tenant.email) {
+      sendSubscriptionEventEmail({
+        toEmail: tenant.email,
+        ownerName: tenant.businessName,
+        businessName: tenant.businessName,
+        eventTitle: `${numCredits} ${type} Booster Credits Credited`,
+        summaryText: `Super Admin ne aapke store "${tenant.businessName}" me +${numCredits} ${type} booster credits add kiye hain.`,
+        planName: `${numCredits} ${type} Booster`,
+        amountPaid: 0,
+        paymentMethod: 'SUPER_ADMIN_GRANT',
+        notifySuperAdmin: false,
+      }).catch(() => {});
+    }
 
     await cache.delPattern(`*${id}*`);
     await cache.flush();

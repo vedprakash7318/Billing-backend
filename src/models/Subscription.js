@@ -28,6 +28,9 @@ const subscriptionSchema = new mongoose.Schema(
     autoPayMandateId: { type: String, trim: true },
     transactionRef: { type: String, trim: true },
     notes: { type: String, trim: true },
+    autoPayReminderSentAt: { type: Date, default: null },
+    expiryReminderSentAt: { type: Date, default: null },
+    expiredEmailSentAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

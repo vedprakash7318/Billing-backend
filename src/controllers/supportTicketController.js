@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const SupportTicket = require('../models/SupportTicket');
 const Tenant = require('../models/Tenant');
 const GlobalSetting = require('../models/GlobalSetting');
+const { sendTicketCreatedEmails, sendTicketResolvedEmails } = require('../utils/emailService');
 
 const DEFAULT_SUPPORT_CATEGORIES = [
   { label: 'Billing & POS', isActive: true },
@@ -103,6 +104,12 @@ exports.createTicket = async (req, res) => {
       description: description.trim(),
       status: 'OPEN',
     });
+
+    sendTicketCreatedEmails({
+      ticket: ticket.toObject(),
+      storeName: req.tenant.businessName || 'Store',
+      storeAdminEmail: req.tenant.email || '',
+    }).catch(() => {});
 
     return res.status(201).json({
       success: true,
@@ -291,6 +298,12 @@ exports.updateTicketResolution = async (req, res) => {
     const populated = await SupportTicket.findById(ticket._id)
       .populate('tenant', 'businessName slug phone email')
       .lean();
+
+    sendTicketResolvedEmails({
+      ticket: populated,
+      storeName: populated.tenant?.businessName || 'Store',
+      storeAdminEmail: populated.tenant?.email || '',
+    }).catch(() => {});
 
     return res.json({
       success: true,

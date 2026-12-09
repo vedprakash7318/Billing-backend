@@ -5,7 +5,7 @@ const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const GlobalSetting = require('../models/GlobalSetting');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
-const { sendStoreActivationEmail } = require('../utils/emailService');
+const { sendStoreActivationEmail, notifySuperAdminNewStore } = require('../utils/emailService');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 
 function validateSignupInput(body) {
@@ -215,18 +215,31 @@ exports.verifyAndActivatePurchase = async (req, res) => {
     });
 
     const links = await resolveAppLinks();
-    const emailResult = await sendStoreActivationEmail({
-      toEmail: cleanEmail,
-      ownerName: ownerName.trim(),
-      businessName: tenant.businessName,
-      password,
-      planName: plan.name,
-      endDate: subscription.endDate,
-      amountPaid: plan.price,
-      paymentRef: razorpay_payment_id,
-      appDownloadUrl: links.appDownloadUrl,
-      adminWebUrl: links.adminWebUrl,
-    });
+    const [emailResult] = await Promise.all([
+      sendStoreActivationEmail({
+        toEmail: cleanEmail,
+        ownerName: ownerName.trim(),
+        businessName: tenant.businessName,
+        password,
+        planName: plan.name,
+        endDate: subscription.endDate,
+        amountPaid: plan.price,
+        paymentRef: razorpay_payment_id,
+        appDownloadUrl: links.appDownloadUrl,
+        adminWebUrl: links.adminWebUrl,
+      }),
+      notifySuperAdminNewStore({
+        businessName: tenant.businessName,
+        ownerName: ownerName.trim(),
+        email: cleanEmail,
+        phone,
+        planName: plan.name,
+        amountPaid: plan.price,
+        paymentMethod: 'RAZORPAY',
+        paymentRef: razorpay_payment_id,
+        source: 'Website Self-Purchase',
+      }).catch(() => {}),
+    ]);
 
     return res.status(201).json({
       success: true,
@@ -301,18 +314,31 @@ exports.activateFreePurchase = async (req, res) => {
     });
 
     const links = await resolveAppLinks();
-    const emailResult = await sendStoreActivationEmail({
-      toEmail: cleanEmail,
-      ownerName: ownerName.trim(),
-      businessName: tenant.businessName,
-      password,
-      planName: plan.name,
-      endDate: subscription.endDate,
-      amountPaid: 0,
-      paymentRef: 'FREE_TRIAL',
-      appDownloadUrl: links.appDownloadUrl,
-      adminWebUrl: links.adminWebUrl,
-    });
+    const [emailResult] = await Promise.all([
+      sendStoreActivationEmail({
+        toEmail: cleanEmail,
+        ownerName: ownerName.trim(),
+        businessName: tenant.businessName,
+        password,
+        planName: plan.name,
+        endDate: subscription.endDate,
+        amountPaid: 0,
+        paymentRef: 'FREE_TRIAL',
+        appDownloadUrl: links.appDownloadUrl,
+        adminWebUrl: links.adminWebUrl,
+      }),
+      notifySuperAdminNewStore({
+        businessName: tenant.businessName,
+        ownerName: ownerName.trim(),
+        email: cleanEmail,
+        phone,
+        planName: plan.name,
+        amountPaid: 0,
+        paymentMethod: 'FREE',
+        paymentRef: 'FREE_TRIAL',
+        source: 'Website Free Trial',
+      }).catch(() => {}),
+    ]);
 
     return res.status(201).json({
       success: true,

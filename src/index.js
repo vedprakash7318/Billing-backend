@@ -32,6 +32,7 @@ const superAdminTicketRoutes = require('./routes/superAdminTicketRoutes');
 const publicPurchaseRoutes = require('./routes/publicPurchaseRoutes');
 const webhookRoutes = require('./routes/webhookRoutes');
 const invoiceController = require('./controllers/invoiceController');
+const { startNotificationScheduler } = require('./utils/notificationScheduler');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
@@ -82,6 +83,7 @@ async function startServer() {
       console.log('✓ Connected to MongoDB Atlas successfully');
       app.listen(PORT, () => {
         console.log(`✓ Billing SaaS Express Server listening on http://localhost:${PORT}`);
+        startNotificationScheduler();
       });
       return;
     } catch (err) {

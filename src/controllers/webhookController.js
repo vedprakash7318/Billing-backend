@@ -6,6 +6,7 @@ const { calculateSubscriptionDates } = require('../utils/duration');
 const { applyPlanQuota } = require('../utils/quotaHelper');
 const cache = require('../utils/cache');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
+const { sendAutoPayStatusEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
 
 exports.handleRazorpayWebhook = async (req, res) => {
   try {
@@ -71,6 +72,17 @@ exports.handleRazorpayWebhook = async (req, res) => {
           await cache.del(`sub_overview_${tenant._id}`);
           await cache.del(`stats_${tenant._id}`);
           await invalidateTenantAuthCache(tenant._id, tenant.owner);
+          if (tenant.email) {
+            sendAutoPayStatusEmail({
+              toEmail: tenant.email,
+              ownerName: tenant.businessName,
+              businessName: tenant.businessName,
+              status: 'CANCELLED',
+              mandateId: tenant.autoPayMandateId,
+              method: tenant.autoPayMethod,
+              reason: tenant.autoPayFailureReason,
+            }).catch(() => {});
+          }
           console.log(`[Webhook] AutoPay mandate cancelled for store: ${tenant.businessName}`);
         }
       }
@@ -94,6 +106,17 @@ exports.handleRazorpayWebhook = async (req, res) => {
         await cache.del(`sub_overview_${tenant._id}`);
         await cache.del(`stats_${tenant._id}`);
         await invalidateTenantAuthCache(tenant._id, tenant.owner);
+        if (tenant.email) {
+          sendAutoPayStatusEmail({
+            toEmail: tenant.email,
+            ownerName: tenant.businessName,
+            businessName: tenant.businessName,
+            status: 'PAYMENT_FAILED',
+            mandateId: tenant.autoPayMandateId,
+            method: tenant.autoPayMethod,
+            reason: tenant.autoPayFailureReason,
+          }).catch(() => {});
+        }
         console.log(`[Webhook] Payment failed for store: ${tenant.businessName}. Subscription will NOT be renewed!`);
       }
     }
@@ -166,6 +189,21 @@ exports.handleRazorpayWebhook = async (req, res) => {
           await cache.del(`sub_overview_${tenant._id}`);
           await cache.del(`stats_${tenant._id}`);
           await invalidateTenantAuthCache(tenant._id, tenant.owner);
+          if (tenant.email) {
+            sendSubscriptionEventEmail({
+              toEmail: tenant.email,
+              ownerName: tenant.businessName,
+              businessName: tenant.businessName,
+              eventTitle: 'AutoPay Subscription Renewed',
+              summaryText: `Aapke UPI AutoPay mandate ke zariye ${plan.name} ka auto-renewal successfully complete ho gaya hai.`,
+              planName: plan.name,
+              amountPaid: plan.price,
+              endDate,
+              paymentMethod: 'UPI AutoPay',
+              paymentRef: payment.id,
+              notifySuperAdmin: true,
+            }).catch(() => {});
+          }
           console.log(`[Webhook] Subscription successfully auto-renewed for: ${tenant.businessName}`);
         }
       }

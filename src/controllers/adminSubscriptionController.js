@@ -10,6 +10,7 @@ const cache = require('../utils/cache');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
+const { sendSubscriptionEventEmail, sendAutoPayStatusEmail } = require('../utils/emailService');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -416,6 +417,23 @@ exports.verifyRazorpayPayment = async (req, res) => {
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
 
+    const adminEmail = tenant.email || req.user?.email;
+    if (adminEmail) {
+      sendSubscriptionEventEmail({
+        toEmail: adminEmail,
+        ownerName: req.user?.name || tenant.businessName,
+        businessName: tenant.businessName,
+        eventTitle: 'Subscription Plan Activated',
+        summaryText: `Aapka "${plan.name}" plan successfully activate ho gaya hai. Remaining trial/plan days bhi naye plan me stack kar diye gaye hain.`,
+        planName: plan.name,
+        amountPaid: plan.price,
+        endDate,
+        paymentMethod: 'RAZORPAY',
+        paymentRef: razorpay_payment_id,
+        notifySuperAdmin: true,
+      }).catch(() => {});
+    }
+
     return res.json({
       success: true,
       message: `🎉 Payment successful! Plan "${plan.name}" activated. Valid until ${endDate.toLocaleDateString('en-IN')}`,
@@ -517,6 +535,22 @@ exports.activateFreePlan = async (req, res) => {
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
+
+    const adminEmail = tenant.email || req.user?.email;
+    if (adminEmail) {
+      sendSubscriptionEventEmail({
+        toEmail: adminEmail,
+        ownerName: req.user?.name || tenant.businessName,
+        businessName: tenant.businessName,
+        eventTitle: 'Free Plan / Trial Activated',
+        summaryText: `Aapka "${plan.name}" plan activate ho chuka hai.`,
+        planName: plan.name,
+        amountPaid: 0,
+        endDate,
+        paymentMethod: 'FREE',
+        notifySuperAdmin: true,
+      }).catch(() => {});
+    }
 
     return res.json({
       success: true,
@@ -673,6 +707,22 @@ exports.verifyAddOnPayment = async (req, res) => {
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
+
+    const adminEmail = tenant.email || req.user?.email;
+    if (adminEmail) {
+      sendSubscriptionEventEmail({
+        toEmail: adminEmail,
+        ownerName: req.user?.name || tenant.businessName,
+        businessName: tenant.businessName,
+        eventTitle: 'Booster Pack Recharged',
+        summaryText: `+${pack.credits} ${pack.type} credits (Lifetime Validity) aapke store account me add kar diye gaye hain.`,
+        planName: `${pack.title} (+${pack.credits} ${pack.type})`,
+        amountPaid: pack.price,
+        paymentMethod: 'RAZORPAY',
+        paymentRef: razorpay_payment_id,
+        notifySuperAdmin: true,
+      }).catch(() => {});
+    }
 
     return res.json({
       success: true,
@@ -831,6 +881,18 @@ exports.verifyAutoPayMandate = async (req, res) => {
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
 
+    const adminEmail = tenant.email || req.user?.email;
+    if (adminEmail) {
+      sendAutoPayStatusEmail({
+        toEmail: adminEmail,
+        ownerName: req.user?.name || tenant.businessName,
+        businessName: tenant.businessName,
+        status: 'ACTIVE',
+        mandateId: razorpay_payment_id,
+        method: tenant.autoPayMethod,
+      }).catch(() => {});
+    }
+
     return res.json({
       success: true,
       message: 'Google Pay / UPI AutoPay mandate authorized successfully! Subscriptions will auto-renew when payment is received.',
@@ -877,6 +939,19 @@ exports.cancelAutoPay = async (req, res) => {
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
+
+    const adminEmail = tenant.email || req.user?.email;
+    if (adminEmail) {
+      sendAutoPayStatusEmail({
+        toEmail: adminEmail,
+        ownerName: req.user?.name || tenant.businessName,
+        businessName: tenant.businessName,
+        status: 'CANCELLED',
+        mandateId: tenant.autoPayMandateId,
+        method: tenant.autoPayMethod,
+        reason: tenant.autoPayFailureReason,
+      }).catch(() => {});
+    }
 
     return res.json({
       success: true,
