@@ -95,8 +95,8 @@ function mapRazorpayPeriod(durationType, durationValue = 1) {
   const val = Math.max(1, Number(durationValue) || 1);
   switch (durationType) {
     case 'MINUTES':
-      // Razorpay Subscriptions enforce >=7 days minimum interval for real UPI AutoPay e-Mandate
-      return { period: 'daily', interval: 7 };
+      // Use standard weekly period (universally supported by all NPCI UPI AutoPay PSP apps & banks)
+      return { period: 'weekly', interval: 1 };
     case 'DAILY':
       return val >= 7 ? { period: 'daily', interval: val } : null;
     case 'WEEKLY':
