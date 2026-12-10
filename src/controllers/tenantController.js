@@ -9,6 +9,7 @@ const AddOnOrder = require('../models/AddOnOrder');
 const cache = require('../utils/cache');
 const { calculateSubscriptionDates } = require('../utils/duration');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
+const { invalidateTenantAuthCache } = require('../middleware/auth');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
 
@@ -268,16 +269,26 @@ exports.extendSubscription = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Plan not found' });
     }
 
+    const effectiveDurationType = customDays ? 'CUSTOM_DAYS' : (durationType || plan.durationType);
+    const effectiveDurationValue = customDays
+      ? Number(customDays)
+      : durationValue
+      ? Number(durationValue)
+      : plan.durationValue;
+
     const now = new Date();
     let startDate = now;
-    if (tenant.currentSubscription && new Date(tenant.currentSubscription.endDate) > now && !customStartDate) {
+    if (
+      effectiveDurationType !== 'MINUTES' &&
+      tenant.currentSubscription &&
+      tenant.currentSubscription.endDate &&
+      new Date(tenant.currentSubscription.endDate) > now &&
+      !customStartDate
+    ) {
       startDate = new Date(tenant.currentSubscription.endDate);
     } else if (customStartDate) {
       startDate = new Date(customStartDate);
     }
-
-    const effectiveDurationType = durationType || plan.durationType;
-    const effectiveDurationValue = customDays ? Number(customDays) : (durationValue ? Number(durationValue) : plan.durationValue);
 
     const dates = calculateSubscriptionDates(effectiveDurationType, effectiveDurationValue, startDate);
 
@@ -289,17 +300,22 @@ exports.extendSubscription = async (req, res) => {
       status: plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE',
       paymentStatus: plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE' ? 'FREE' : paymentStatus,
       amountPaid: (amountPaid !== undefined && amountPaid !== null && amountPaid !== '') ? Number(amountPaid) : plan.price,
+      planDays: dates.durationDays || 0,
       paymentMethod: paymentMethod || 'MANUAL',
       notes: notes ? notes.trim() : `Extended with ${plan.name}`,
     });
 
     tenant.currentSubscription = newSub._id;
     tenant.status = plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE';
+    await tenant.save();
 
     // Credit plan's SMS & WhatsApp quotas if included (Preserving booster quota!)
     await applyPlanQuota(tenant._id, plan);
+    await cache.del(`sub_overview_${id}`);
+    await cache.del(`stats_${id}`);
     await cache.delPattern(`*${id}*`);
     await cache.flush();
+    await invalidateTenantAuthCache(tenant._id, tenant.owner);
 
     try {
       await AuditLog.create({
