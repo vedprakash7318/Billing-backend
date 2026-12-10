@@ -12,7 +12,7 @@ const planSchema = new mongoose.Schema(
     },
     durationType: {
       type: String,
-      enum: ['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY', 'CUSTOM_DAYS', 'LIFETIME'],
+      enum: ['MINUTES', 'DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY', 'CUSTOM_DAYS', 'LIFETIME'],
       default: 'MONTHLY',
     },
     durationValue: { type: Number, default: 1 }, // e.g. 7 for daily, 1 for month, 45 for custom days

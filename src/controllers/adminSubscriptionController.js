@@ -18,6 +18,9 @@ function calculateEndDate(baseDate, durationType, durationValue = 1) {
   const val = Number(durationValue) || 1;
 
   switch (durationType) {
+    case 'MINUTES':
+      end.setMinutes(end.getMinutes() + val);
+      break;
     case 'DAILY':
       end.setDate(end.getDate() + val);
       break;
@@ -50,6 +53,7 @@ function calculateStackedDates(currentSub, plan) {
   let stackedPreviousDays = 0;
 
   if (
+    plan.durationType !== 'MINUTES' &&
     currentSub &&
     currentSub.endDate &&
     new Date(currentSub.endDate) > now &&
@@ -60,7 +64,7 @@ function calculateStackedDates(currentSub, plan) {
   }
 
   const endDate = calculateEndDate(baseDate, plan.durationType, plan.durationValue);
-  const planDays = Math.round((endDate.getTime() - baseDate.getTime()) / (1000 * 60 * 60 * 24));
+  const planDays = Math.max(0, Math.round((endDate.getTime() - baseDate.getTime()) / (1000 * 60 * 60 * 24)));
 
   return { startDate: now, endDate, baseDate, stackedPreviousDays, planDays };
 }
@@ -68,6 +72,8 @@ function calculateStackedDates(currentSub, plan) {
 function formatCycleLabel(durationType, durationValue = 1) {
   const val = Math.max(1, Number(durationValue) || 1);
   switch (durationType) {
+    case 'MINUTES':
+      return val === 1 ? 'Every Minute' : `Every ${val} Minutes`;
     case 'DAILY':
       return val === 1 ? 'Every Day' : `Every ${val} Days`;
     case 'WEEKLY':
@@ -88,6 +94,9 @@ function formatCycleLabel(durationType, durationValue = 1) {
 function mapRazorpayPeriod(durationType, durationValue = 1) {
   const val = Math.max(1, Number(durationValue) || 1);
   switch (durationType) {
+    case 'MINUTES':
+      // Razorpay Subscriptions enforce >=7 days minimum interval for real UPI AutoPay e-Mandate
+      return { period: 'daily', interval: 7 };
     case 'DAILY':
       return val >= 7 ? { period: 'daily', interval: val } : null;
     case 'WEEKLY':
@@ -170,7 +179,15 @@ exports.getSubscriptionOverview = async (req, res) => {
     const tenantId = req.tenant._id;
     const overviewCacheKey = `sub_overview_${tenantId}`;
     const cachedOverview = await cache.get(overviewCacheKey);
-    if (cachedOverview) {
+    const cachedEndMs = cachedOverview?.currentSubscription?.endDate
+      ? new Date(cachedOverview.currentSubscription.endDate).getTime()
+      : null;
+    const isStaleExpiryCache =
+      cachedOverview &&
+      cachedEndMs &&
+      cachedEndMs <= Date.now() &&
+      cachedOverview.currentSubscription?.status !== 'EXPIRED';
+    if (cachedOverview && !isStaleExpiryCache && cachedOverview?.currentSubscription?.durationType !== 'MINUTES') {
       return res.json({ success: true, data: cachedOverview, fromCache: true });
     }
 
@@ -208,24 +225,26 @@ exports.getSubscriptionOverview = async (req, res) => {
     if (sub && sub.endDate) {
       const now = new Date();
       const end = new Date(sub.endDate);
-      daysRemaining = Math.ceil((end.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
+      const msLeft = end.getTime() - now.getTime();
+      daysRemaining = Math.ceil(msLeft / (1000 * 60 * 60 * 24));
 
-      if (daysRemaining <= 0 || sub.status === 'EXPIRED') {
+      if (msLeft <= 0 || sub.status === 'EXPIRED') {
         isExpired = true;
         canActivate = true;
         daysRemaining = 0;
         stackedDisplay = 'Expired';
       } else {
-        // Stacked breakdown: e.g. 3+30 day left
-        if (sub.stackedPreviousDays && sub.stackedPreviousDays > 0) {
+        if (sub.plan?.durationType === 'MINUTES' || msLeft < 24 * 60 * 60 * 1000) {
+          const minsLeft = Math.max(1, Math.ceil(msLeft / 60000));
+          stackedDisplay = minsLeft < 60 ? `${minsLeft} min left` : `${Math.ceil(minsLeft / 60)} hr left`;
+        } else if (sub.stackedPreviousDays && sub.stackedPreviousDays > 0) {
+          // Stacked breakdown: e.g. 3+30 day left
           stackedDisplay = `${sub.stackedPreviousDays}+${sub.planDays || 30} day left`;
         } else if (daysRemaining > 30) {
           stackedDisplay = `${daysRemaining - 30}+30 day left`;
         } else {
           stackedDisplay = `${daysRemaining} day left`;
         }
-
-        const isTrial = sub.status === 'TRIAL' || sub.paymentStatus === 'FREE' || sub.plan?.planType === 'FREE_TRIAL';
 
         // Merchants can renew or stack plans anytime! Remaining days are preserved.
         canActivate = true;

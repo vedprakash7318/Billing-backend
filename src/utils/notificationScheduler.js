@@ -132,14 +132,14 @@ async function runSubscriptionAndAutoPayCheck() {
 }
 
 function startNotificationScheduler() {
-  // Run once shortly after boot, then every 30 minutes
+  // Run once shortly after boot, then every 60 seconds so short test plans trigger expiry/reminders promptly
   setTimeout(() => {
     runSubscriptionAndAutoPayCheck().catch(() => {});
   }, 15000);
 
   const timer = setInterval(() => {
     runSubscriptionAndAutoPayCheck().catch(() => {});
-  }, 30 * 60 * 1000);
+  }, 60 * 1000);
 
   if (typeof timer.unref === 'function') {
     timer.unref();

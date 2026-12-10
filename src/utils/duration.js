@@ -7,6 +7,10 @@ function calculateSubscriptionDates(durationType, durationValue = 1, startDateIn
   const val = Math.max(1, Number(durationValue) || 1);
 
   switch (durationType) {
+    case 'MINUTES':
+      endDate.setMinutes(endDate.getMinutes() + val);
+      break;
+
     case 'DAILY':
       endDate.setDate(endDate.getDate() + val);
       break;
@@ -36,12 +40,15 @@ function calculateSubscriptionDates(durationType, durationValue = 1, startDateIn
       break;
   }
 
-  return { startDate, endDate };
+  const durationDays = Math.max(0, Math.round((endDate.getTime() - startDate.getTime()) / (1000 * 60 * 60 * 24)));
+  return { startDate, endDate, durationDays };
 }
 
 function formatDurationLabel(durationType, durationValue = 1) {
   const val = Number(durationValue) || 1;
   switch (durationType) {
+    case 'MINUTES':
+      return `${val} ${val === 1 ? 'Minute' : 'Minutes'}`;
     case 'DAILY':
       return `${val} ${val === 1 ? 'Day' : 'Days'}`;
     case 'WEEKLY':
