@@ -65,6 +65,105 @@ function calculateStackedDates(currentSub, plan) {
   return { startDate: now, endDate, baseDate, stackedPreviousDays, planDays };
 }
 
+function formatCycleLabel(durationType, durationValue = 1) {
+  const val = Math.max(1, Number(durationValue) || 1);
+  switch (durationType) {
+    case 'DAILY':
+      return val === 1 ? 'Every Day' : `Every ${val} Days`;
+    case 'WEEKLY':
+      return val === 1 ? 'Every Week' : `Every ${val} Weeks`;
+    case 'MONTHLY':
+      return val === 1 ? 'Every Month' : `Every ${val} Months`;
+    case 'YEARLY':
+      return val === 1 ? 'Every Year' : `Every ${val} Years`;
+    case 'CUSTOM_DAYS':
+      return `Every ${val} Days`;
+    case 'LIFETIME':
+      return 'Lifetime';
+    default:
+      return 'Every Month';
+  }
+}
+
+function mapRazorpayPeriod(durationType, durationValue = 1) {
+  const val = Math.max(1, Number(durationValue) || 1);
+  switch (durationType) {
+    case 'DAILY':
+      return val >= 7 ? { period: 'daily', interval: val } : null;
+    case 'WEEKLY':
+      return { period: 'weekly', interval: val };
+    case 'MONTHLY':
+      return { period: 'monthly', interval: val };
+    case 'YEARLY':
+      return { period: 'yearly', interval: val };
+    case 'CUSTOM_DAYS':
+      if (val % 30 === 0) return { period: 'monthly', interval: val / 30 };
+      if (val % 7 === 0) return { period: 'weekly', interval: val / 7 };
+      return val >= 7 ? { period: 'daily', interval: val } : null;
+    default:
+      return { period: 'monthly', interval: 1 };
+  }
+}
+
+function evaluateAutoPayEligibility(tenant) {
+  const sub = tenant?.currentSubscription;
+  const plan = sub?.plan;
+  const now = new Date();
+
+  if (!sub || !sub.endDate) {
+    return {
+      canSetup: false,
+      code: 'NO_SUBSCRIPTION',
+      reason: 'Koi active subscription nahi hai. Pehle koi Paid Plan purchase karein, tabhi uske exact amount ka UPI AutoPay set hoga.',
+    };
+  }
+
+  const end = new Date(sub.endDate);
+  if (sub.status === 'EXPIRED' || tenant?.status === 'EXPIRED' || end <= now) {
+    return {
+      canSetup: false,
+      code: 'SUBSCRIPTION_EXPIRED',
+      reason: 'Aapka subscription expire ho chuka hai. Pehle koi Paid Plan renew ya purchase karein, uske baad AutoPay set karein.',
+    };
+  }
+
+  const isFreeOrTrial =
+    sub.status === 'TRIAL' ||
+    sub.paymentStatus === 'FREE' ||
+    !plan ||
+    plan.planType === 'FREE_TRIAL' ||
+    plan.planType === 'FREE' ||
+    Number(plan.price) <= 0;
+
+  if (isFreeOrTrial) {
+    return {
+      canSetup: false,
+      code: 'FREE_TRIAL_BLOCKED',
+      reason: 'Free Trial / Free plan par UPI AutoPay set nahi hota. Jab aap koi Paid Plan purchase karenge, tabhi us plan ke exact amount (₹) ke liye AutoPay set kar payenge.',
+    };
+  }
+
+  if (plan.durationType === 'LIFETIME') {
+    return {
+      canSetup: false,
+      code: 'LIFETIME_PLAN',
+      reason: 'Lifetime plan par recurring AutoPay ki zaroorat nahi hoti.',
+    };
+  }
+
+  return {
+    canSetup: true,
+    planId: plan._id,
+    planName: plan.name,
+    amount: Number(plan.price),
+    durationType: plan.durationType,
+    durationValue: plan.durationValue || 1,
+    cycleLabel: formatCycleLabel(plan.durationType, plan.durationValue),
+    nextDebitDate: sub.endDate,
+    razorpayPeriod: mapRazorpayPeriod(plan.durationType, plan.durationValue),
+  };
+}
+
 // 1. GET Current subscription status, available plans, and history
 exports.getSubscriptionOverview = async (req, res) => {
   try {
@@ -98,6 +197,7 @@ exports.getSubscriptionOverview = async (req, res) => {
     ]);
 
     const sub = tenant?.currentSubscription;
+    const autoPayCheck = evaluateAutoPayEligibility(tenant);
     let daysRemaining = null;
     let isExpired = false;
     let canActivate = true;
@@ -164,14 +264,26 @@ exports.getSubscriptionOverview = async (req, res) => {
       stackedDisplay,
       renewalOpenDate,
       renewalDaysLeft,
-      isAutoPayEnabled: Boolean(tenant?.isAutoPayEnabled || sub?.isAutoPayEnabled),
+      isAutoPayEnabled: Boolean(tenant?.isAutoPayEnabled),
       autoPay: {
         isEnabled: Boolean(tenant?.isAutoPayEnabled),
         status: tenant?.autoPayStatus || (tenant?.isAutoPayEnabled ? 'ACTIVE' : 'INACTIVE'),
         mandateId: tenant?.autoPayMandateId || null,
+        razorpaySubscriptionId: tenant?.razorpaySubscriptionId || null,
         method: tenant?.autoPayMethod || 'UPI_AUTOPAY',
         authorizedAt: tenant?.autoPayAuthorizedAt || null,
         failureReason: tenant?.autoPayFailureReason || null,
+        planId: tenant?.autoPayPlan || null,
+        planName: tenant?.autoPayPlanName || sub?.plan?.name || '',
+        amount: Number(tenant?.autoPayAmount || autoPayCheck.amount || 0),
+        cycle: tenant?.autoPayCycle || autoPayCheck.cycleLabel || '',
+        canSetup: autoPayCheck.canSetup,
+        eligibilityCode: autoPayCheck.code || null,
+        eligibilityReason: autoPayCheck.reason || '',
+        targetPlanName: autoPayCheck.planName || null,
+        targetAmount: autoPayCheck.amount || 0,
+        targetCycle: autoPayCheck.cycleLabel || '',
+        nextDebitDate: autoPayCheck.nextDebitDate || null,
       },
       razorpayKeyId: (await resolveRazorpayCredentials()).keyId || '',
       quotas: {
@@ -379,7 +491,24 @@ exports.verifyRazorpayPayment = async (req, res) => {
     // Stack dates: preserve existing remaining days (e.g. 3 days of trial + 1 Month)
     const { startDate, endDate, stackedPreviousDays, planDays } = calculateStackedDates(tenant.currentSubscription, plan);
 
-    const isAutoPay = Boolean(req.body.isAutoPayEnabled || req.body.autoPay);
+    const isPaidNewPlan = plan.planType !== 'FREE_TRIAL' && plan.planType !== 'FREE' && Number(plan.price) > 0;
+    const hadActiveSamePlanMandate =
+      Boolean(tenant.isAutoPayEnabled) &&
+      tenant.autoPayStatus === 'ACTIVE' &&
+      tenant.autoPayPlan &&
+      String(tenant.autoPayPlan) === String(plan._id);
+
+    // If admin switched to a different paid plan while an old Razorpay mandate existed, cancel old mandate cleanly so they re-consent to new amount
+    if (tenant.isAutoPayEnabled && !hadActiveSamePlanMandate && tenant.razorpaySubscriptionId) {
+      try {
+        const { client: rzp } = await getRazorpayClientAndCreds();
+        await rzp.subscriptions.cancel(tenant.razorpaySubscriptionId);
+      } catch (cancelErr) {
+        console.warn('Previous Razorpay subscription cancel warning:', cancelErr.message);
+      }
+    }
+
+    const keepAutoPay = isPaidNewPlan && hadActiveSamePlanMandate;
 
     // Create Subscription record (recorded for Super Admin & Merchant)
     const newSub = await Subscription.create({
@@ -392,8 +521,9 @@ exports.verifyRazorpayPayment = async (req, res) => {
       amountPaid: plan.price,
       stackedPreviousDays,
       planDays,
-      paymentMethod: 'UPI',
-      isAutoPayEnabled: isAutoPay,
+      paymentMethod: 'RAZORPAY',
+      isAutoPayEnabled: keepAutoPay,
+      autoPayMandateId: keepAutoPay ? tenant.autoPayMandateId : undefined,
       transactionRef: razorpay_payment_id,
       notes: `Razorpay Order: ${razorpay_order_id} | Payment: ${razorpay_payment_id} | Paid on ${new Date().toLocaleDateString('en-IN')}`,
     });
@@ -401,7 +531,14 @@ exports.verifyRazorpayPayment = async (req, res) => {
     // Update Tenant
     tenant.currentSubscription = newSub._id;
     tenant.status = 'ACTIVE';
-    tenant.isAutoPayEnabled = isAutoPay;
+    if (!keepAutoPay) {
+      tenant.isAutoPayEnabled = false;
+      tenant.razorpaySubscriptionId = null;
+      if (tenant.autoPayStatus === 'ACTIVE') {
+        tenant.autoPayStatus = 'INACTIVE';
+        tenant.autoPayFailureReason = `Plan changed to ${plan.name} (₹${plan.price}). Please authorize AutoPay for the new plan amount.`;
+      }
+    }
     // Mark trial as used so it cannot be re-activated
     if (plan.planType === 'FREE_TRIAL' || plan.price === 0) {
       tenant.hasUsedTrial = true;
@@ -742,14 +879,30 @@ exports.verifyAddOnPayment = async (req, res) => {
   }
 };
 
-// 7. Toggle AutoPay / Auto-Renew
+// 7. Toggle AutoPay / Auto-Renew (Restricted: Paid Plan + Existing Mandate Only)
 exports.toggleAutoPay = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
-    const tenant = await Tenant.findById(tenantId);
+    const tenant = await Tenant.findById(tenantId).populate({
+      path: 'currentSubscription',
+      populate: { path: 'plan' },
+    });
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
 
     const nextVal = req.body.enabled !== undefined ? Boolean(req.body.enabled) : !tenant.isAutoPayEnabled;
+    if (nextVal) {
+      const check = evaluateAutoPayEligibility(tenant);
+      if (!check.canSetup) {
+        return res.status(400).json({ success: false, error: check.reason });
+      }
+      if (!tenant.autoPayMandateId) {
+        return res.status(400).json({
+          success: false,
+          error: `Please authorize UPI AutoPay for ${check.planName} (₹${check.amount} • ${check.cycleLabel}) first.`,
+        });
+      }
+    }
+
     tenant.isAutoPayEnabled = nextVal;
     if (!nextVal) {
       tenant.autoPayStatus = 'CANCELLED';
@@ -759,20 +912,31 @@ exports.toggleAutoPay = async (req, res) => {
     }
 
     if (tenant.currentSubscription) {
-      await Subscription.findByIdAndUpdate(tenant.currentSubscription, { isAutoPayEnabled: nextVal });
+      await Subscription.findByIdAndUpdate(tenant.currentSubscription._id, { isAutoPayEnabled: nextVal });
     }
 
     await tenant.save();
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
+
+    return res.json({
+      success: true,
+      message: nextVal ? 'AutoPay enabled.' : 'AutoPay cancelled.',
+      data: {
+        isEnabled: nextVal,
+        isAutoPayEnabled: nextVal,
+        status: tenant.autoPayStatus,
+        autoPayStatus: tenant.autoPayStatus,
+      },
+    });
   } catch (error) {
     console.error('toggleAutoPay error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to toggle AutoPay' });
   }
 };
 
-// 8. POST Setup UPI AutoPay Mandate Order
+// 8. POST Setup UPI AutoPay Mandate (Locked strictly to Active Paid Subscription Plan & Amount)
 exports.setupAutoPayMandateOrder = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
@@ -782,23 +946,100 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
     });
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
 
+    const check = evaluateAutoPayEligibility(tenant);
+    if (!check.canSetup) {
+      return res.status(400).json({
+        success: false,
+        code: check.code,
+        error: check.reason,
+      });
+    }
+
     const { client: razorpay, keyId } = await getRazorpayClientAndCreds();
     const currentSub = tenant.currentSubscription;
-    const plan = currentSub?.plan;
+    const plan = currentSub.plan;
+    const amountInPaise = Math.round(check.amount * 100);
 
-    // Authorization amount for UPI mandate (e.g. ₹2 refundable auth or nominal)
-    const authAmount = 200; // ₹2.00 in paise
+    // Primary Real Flow: Razorpay Subscriptions API so checkout displays exact recurring ₹amount + cycle
+    if (check.razorpayPeriod) {
+      try {
+        const rzpPlan = await razorpay.plans.create({
+          period: check.razorpayPeriod.period,
+          interval: check.razorpayPeriod.interval,
+          item: {
+            name: `${plan.name} (${check.cycleLabel})`,
+            amount: amountInPaise,
+            currency: plan.currency || 'INR',
+            description: `Auto-renewal for ${tenant.businessName}`,
+          },
+          notes: {
+            appPlanId: plan._id.toString(),
+            tenantId: tenantId.toString(),
+          },
+        });
 
+        const minStartUnix = Math.floor(Date.now() / 1000) + 120;
+        const expiryUnix = Math.floor(new Date(currentSub.endDate).getTime() / 1000);
+        const startAt = Math.max(minStartUnix, expiryUnix);
+
+        const rzpSub = await razorpay.subscriptions.create({
+          plan_id: rzpPlan.id,
+          total_count: check.razorpayPeriod.period === 'yearly' ? 10 : 60,
+          quantity: 1,
+          customer_notify: 1,
+          start_at: startAt,
+          notes: {
+            type: 'AUTOPAY_RENEWAL',
+            tenantId: tenantId.toString(),
+            storeName: tenant.businessName,
+            planId: plan._id.toString(),
+            planName: plan.name,
+            amount: String(check.amount),
+            cycle: check.cycleLabel,
+          },
+        });
+
+        return res.json({
+          success: true,
+          mode: 'SUBSCRIPTION',
+          subscriptionId: rzpSub.id,
+          razorpayPlanId: rzpPlan.id,
+          amount: amountInPaise,
+          displayAmount: check.amount,
+          cycleLabel: check.cycleLabel,
+          nextDebitDate: currentSub.endDate,
+          currency: plan.currency || 'INR',
+          keyId,
+          store: {
+            name: tenant.businessName,
+            email: tenant.email || req.user.email,
+            phone: tenant.phone || req.user.phone || '9876543210',
+          },
+          plan: {
+            id: plan._id,
+            name: plan.name,
+            price: check.amount,
+            cycle: check.cycleLabel,
+          },
+        });
+      } catch (subErr) {
+        console.warn('Razorpay Subscriptions API fallback to Order Mandate:', subErr?.error?.description || subErr.message);
+      }
+    }
+
+    // Fallback Order Mandate if period is non-standard or Subscriptions API unavailable
     const options = {
-      amount: authAmount,
-      currency: 'INR',
+      amount: amountInPaise,
+      currency: plan.currency || 'INR',
       receipt: `mandate_${tenantId.toString().slice(-6)}_${Date.now().toString().slice(-6)}`,
       notes: {
         type: 'UPI_AUTOPAY_MANDATE',
         tenantId: tenantId.toString(),
         storeName: tenant.businessName,
-        planId: plan?._id?.toString() || '',
-        planName: plan?.name || 'Store Subscription',
+        planId: plan._id.toString(),
+        planName: plan.name,
+        recurringAmount: String(check.amount),
+        cycle: check.cycleLabel,
       },
     };
 
@@ -806,8 +1047,12 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
 
     return res.json({
       success: true,
+      mode: 'ORDER',
       orderId: order.id,
       amount: order.amount,
+      displayAmount: check.amount,
+      cycleLabel: check.cycleLabel,
+      nextDebitDate: currentSub.endDate,
       currency: order.currency,
       keyId,
       store: {
@@ -816,8 +1061,10 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
         phone: tenant.phone || req.user.phone || '9876543210',
       },
       plan: {
-        name: plan?.name || 'Standard Plan',
-        price: plan?.price || 499,
+        id: plan._id,
+        name: plan.name,
+        price: check.amount,
+        cycle: check.cycleLabel,
       },
     });
   } catch (error) {
@@ -829,27 +1076,53 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
   }
 };
 
-// 9. POST Verify UPI AutoPay Mandate
+// 9. POST Verify UPI AutoPay Mandate (Supports Razorpay Subscription e-Mandate & Order fallback)
 exports.verifyAutoPayMandate = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature, method } = req.body;
+    const {
+      razorpay_subscription_id,
+      razorpay_order_id,
+      razorpay_payment_id,
+      razorpay_signature,
+      method,
+    } = req.body;
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+    if (!razorpay_payment_id || !razorpay_signature || (!razorpay_subscription_id && !razorpay_order_id)) {
       return res.status(400).json({
         success: false,
-        error: 'Incomplete mandate verification details (order, payment ID, and signature required)',
+        error: 'Incomplete mandate verification details (subscription/order ID, payment ID, and signature required)',
       });
     }
 
-    // Verify HMAC SHA256 Signature
+    const tenant = await Tenant.findById(tenantId).populate({
+      path: 'currentSubscription',
+      populate: { path: 'plan' },
+    });
+    if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
+
+    const check = evaluateAutoPayEligibility(tenant);
+    if (!check.canSetup) {
+      return res.status(400).json({
+        success: false,
+        code: check.code,
+        error: check.reason,
+      });
+    }
+
     const { keySecret } = await resolveRazorpayCredentials();
     if (!keySecret) {
       return res.status(500).json({ success: false, error: 'Razorpay secret not configured on server' });
     }
+
+    // Razorpay Subscription signature uses `payment_id|subscription_id`; Order uses `order_id|payment_id`
+    const payloadToSign = razorpay_subscription_id
+      ? `${razorpay_payment_id}|${razorpay_subscription_id}`
+      : `${razorpay_order_id}|${razorpay_payment_id}`;
+
     const expectedSignature = crypto
       .createHmac('sha256', keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+      .update(payloadToSign)
       .digest('hex');
 
     if (expectedSignature !== razorpay_signature) {
@@ -859,20 +1132,23 @@ exports.verifyAutoPayMandate = async (req, res) => {
       });
     }
 
-    const tenant = await Tenant.findById(tenantId);
-    if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
-
+    const mandateRef = razorpay_subscription_id || razorpay_payment_id;
     tenant.isAutoPayEnabled = true;
     tenant.autoPayStatus = 'ACTIVE';
-    tenant.autoPayMandateId = razorpay_payment_id;
+    tenant.autoPayMandateId = mandateRef;
+    tenant.razorpaySubscriptionId = razorpay_subscription_id || null;
+    tenant.autoPayPlan = check.planId;
+    tenant.autoPayPlanName = check.planName;
+    tenant.autoPayAmount = check.amount;
+    tenant.autoPayCycle = check.cycleLabel;
     tenant.autoPayMethod = method || 'UPI (Google Pay / PhonePe)';
     tenant.autoPayAuthorizedAt = new Date();
     tenant.autoPayFailureReason = null;
 
     if (tenant.currentSubscription) {
-      await Subscription.findByIdAndUpdate(tenant.currentSubscription, {
+      await Subscription.findByIdAndUpdate(tenant.currentSubscription._id, {
         isAutoPayEnabled: true,
-        autoPayMandateId: razorpay_payment_id,
+        autoPayMandateId: mandateRef,
       });
     }
 
@@ -888,21 +1164,28 @@ exports.verifyAutoPayMandate = async (req, res) => {
         ownerName: req.user?.name || tenant.businessName,
         businessName: tenant.businessName,
         status: 'ACTIVE',
-        mandateId: razorpay_payment_id,
+        mandateId: mandateRef,
         method: tenant.autoPayMethod,
+        reason: `Locked on ${check.planName}: ₹${check.amount} (${check.cycleLabel})`,
       }).catch(() => {});
     }
 
     return res.json({
       success: true,
-      message: 'Google Pay / UPI AutoPay mandate authorized successfully! Subscriptions will auto-renew when payment is received.',
+      message: `UPI AutoPay active for ${check.planName} (₹${check.amount} • ${check.cycleLabel}). Next auto-debit scheduled for ${new Date(check.nextDebitDate).toLocaleDateString('en-IN')}.`,
       data: {
         isEnabled: true,
         isAutoPayEnabled: true,
         status: 'ACTIVE',
         autoPayStatus: 'ACTIVE',
-        mandateId: razorpay_payment_id,
-        autoPayMandateId: razorpay_payment_id,
+        mandateId: mandateRef,
+        autoPayMandateId: mandateRef,
+        razorpaySubscriptionId: tenant.razorpaySubscriptionId,
+        planId: check.planId,
+        planName: check.planName,
+        amount: check.amount,
+        cycle: check.cycleLabel,
+        nextDebitDate: check.nextDebitDate,
         method: tenant.autoPayMethod,
         autoPayMethod: tenant.autoPayMethod,
         authorizedAt: tenant.autoPayAuthorizedAt,
@@ -918,16 +1201,26 @@ exports.verifyAutoPayMandate = async (req, res) => {
   }
 };
 
-// 10. POST Cancel AutoPay Mandate
+// 10. POST Cancel AutoPay Mandate (Also cancels Razorpay Subscription if linked)
 exports.cancelAutoPay = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
     const tenant = await Tenant.findById(tenantId);
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
 
+    if (tenant.razorpaySubscriptionId) {
+      try {
+        const { client: razorpay } = await getRazorpayClientAndCreds();
+        await razorpay.subscriptions.cancel(tenant.razorpaySubscriptionId);
+      } catch (rzpErr) {
+        console.warn('Razorpay subscription cancel notice:', rzpErr?.error?.description || rzpErr.message);
+      }
+    }
+
     tenant.isAutoPayEnabled = false;
     tenant.autoPayStatus = 'CANCELLED';
     tenant.autoPayFailureReason = req.body.reason || 'Cancelled by store admin';
+    tenant.razorpaySubscriptionId = null;
 
     if (tenant.currentSubscription) {
       await Subscription.findByIdAndUpdate(tenant.currentSubscription, {
@@ -955,13 +1248,17 @@ exports.cancelAutoPay = async (req, res) => {
 
     return res.json({
       success: true,
-      message: 'UPI AutoPay mandate cancelled. Your store subscription will not auto-renew; manual renewal will be required on expiry.',
+      message: 'UPI AutoPay mandate cancelled. Ab plan expiry par koi auto-debit nahi hoga.',
       data: {
         isEnabled: false,
         isAutoPayEnabled: false,
         status: 'CANCELLED',
         autoPayStatus: 'CANCELLED',
         mandateId: tenant.autoPayMandateId || null,
+        razorpaySubscriptionId: null,
+        planName: tenant.autoPayPlanName || '',
+        amount: tenant.autoPayAmount || 0,
+        cycle: tenant.autoPayCycle || '',
         method: tenant.autoPayMethod || 'UPI',
         authorizedAt: tenant.autoPayAuthorizedAt || null,
         failureReason: tenant.autoPayFailureReason,

@@ -40,18 +40,19 @@ exports.handleRazorpayWebhook = async (req, res) => {
       event === 'mandate.revoked' ||
       event === 'mandate.paused' ||
       event === 'subscription.cancelled' ||
-      event === 'subscription.paused'
+      event === 'subscription.paused' ||
+      event === 'subscription.halted'
     ) {
       const paymentEntity = payload.payment?.entity;
       const subEntity = payload.subscription?.entity;
       const paymentId = paymentEntity?.id;
       const subId = subEntity?.id;
 
-      // Find tenant matching this mandate ID or subscription ID
+      // Find tenant matching this mandate ID or Razorpay Subscription ID
       const query = {
         $or: [
           ...(paymentId ? [{ autoPayMandateId: paymentId }] : []),
-          ...(subId ? [{ autoPayMandateId: subId }] : []),
+          ...(subId ? [{ autoPayMandateId: subId }, { razorpaySubscriptionId: subId }] : []),
         ],
       };
 
@@ -60,6 +61,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
         if (tenant) {
           tenant.isAutoPayEnabled = false;
           tenant.autoPayStatus = 'CANCELLED';
+          tenant.razorpaySubscriptionId = null;
           tenant.autoPayFailureReason = `Mandate cancelled or revoked on UPI / Bank platform (${event})`;
           await tenant.save();
 
@@ -91,13 +93,21 @@ exports.handleRazorpayWebhook = async (req, res) => {
     // 2. AutoPay Payment Failed on Expiry
     if (event === 'payment.failed') {
       const payment = payload.payment?.entity;
+      const subEntity = payload.subscription?.entity;
       const paymentId = payment?.id;
-      const notes = payment?.notes || {};
+      const subId = subEntity?.id;
+      const subNotes = subEntity?.notes || {};
+      const notes = { ...subNotes, ...(payment?.notes || {}) };
       const tenantId = notes.tenantId;
 
       const tenant = tenantId
         ? await Tenant.findById(tenantId)
-        : await Tenant.findOne({ autoPayMandateId: paymentId });
+        : await Tenant.findOne({
+            $or: [
+              ...(paymentId ? [{ autoPayMandateId: paymentId }] : []),
+              ...(subId ? [{ razorpaySubscriptionId: subId }, { autoPayMandateId: subId }] : []),
+            ],
+          });
 
       if (tenant) {
         tenant.autoPayStatus = 'PAYMENT_FAILED';
@@ -124,22 +134,27 @@ exports.handleRazorpayWebhook = async (req, res) => {
     // 3. Payment Captured / Paid / Subscription Charged (Recurring Renewal)
     if (event === 'payment.captured' || event === 'order.paid' || event === 'subscription.charged') {
       const payment = payload.payment?.entity;
-      const subNotes = payload.subscription?.entity?.notes || {};
+      const subEntity = payload.subscription?.entity;
+      const subId = subEntity?.id;
+      const subNotes = subEntity?.notes || {};
       const notes = { ...subNotes, ...(payment?.notes || {}) };
       const isRenewalEvent =
         notes.type === 'AUTOPAY_RENEWAL' || event === 'subscription.charged';
 
-      if (isRenewalEvent && notes.tenantId && notes.planId && payment?.id) {
+      if (isRenewalEvent && payment?.id) {
         // Idempotency guard so webhook retries never stack double days
         const alreadyRecorded = await Subscription.findOne({ transactionRef: payment.id }).lean();
         if (alreadyRecorded) {
           return res.status(200).json({ status: 'already_processed' });
         }
 
-        const [tenant, plan] = await Promise.all([
-          Tenant.findById(notes.tenantId).populate('currentSubscription'),
-          Plan.findById(notes.planId),
-        ]);
+        const tenant = notes.tenantId
+          ? await Tenant.findById(notes.tenantId).populate('currentSubscription')
+          : subId
+            ? await Tenant.findOne({ razorpaySubscriptionId: subId }).populate('currentSubscription')
+            : null;
+        const resolvedPlanId = notes.planId || tenant?.autoPayPlan;
+        const plan = resolvedPlanId ? await Plan.findById(resolvedPlanId) : null;
 
         if (tenant && plan) {
           // Strict cancellation rule: do not auto-extend if admin cancelled AutoPay
@@ -181,6 +196,10 @@ exports.handleRazorpayWebhook = async (req, res) => {
           tenant.isAutoPayEnabled = true;
           tenant.autoPayStatus = 'ACTIVE';
           tenant.autoPayFailureReason = null;
+          if (subId) tenant.razorpaySubscriptionId = subId;
+          tenant.autoPayPlan = plan._id;
+          tenant.autoPayPlanName = plan.name;
+          tenant.autoPayAmount = plan.price;
 
           await tenant.save();
 
