@@ -4,7 +4,7 @@ const Tenant = require('../models/Tenant');
 const cache = require('../utils/cache');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
-const AUTH_CACHE_TTL = 20; // seconds
+const AUTH_CACHE_TTL = 60; // seconds (invalidated automatically on profile/tenant mutations)
 
 async function invalidateUserAuthCache(userId) {
   if (!userId) return;

@@ -162,6 +162,8 @@ exports.createInvoice = async (req, res) => {
         showAddress: true,
         showSignatory: true,
         authorizedSignatoryText: 'Authorized Signatory',
+        signatureUrl: '',
+        showSignatureImage: true,
       };
     }
 

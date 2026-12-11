@@ -25,6 +25,8 @@ const billSettingSchema = new mongoose.Schema(
     upiId: { type: String, trim: true, default: '' },
     authorizedSignatoryText: { type: String, trim: true, default: 'Authorized Signatory' },
     showSignatory: { type: Boolean, default: true },
+    signatureUrl: { type: String, trim: true, default: '' },
+    showSignatureImage: { type: Boolean, default: true },
     paperSize: { type: String, enum: ['THERMAL_80MM', 'THERMAL_58MM', 'A4'], default: 'THERMAL_80MM' },
   },
   { timestamps: true }

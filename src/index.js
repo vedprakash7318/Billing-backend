@@ -7,6 +7,7 @@ try {
 }
 
 const path = require('path');
+const fs = require('fs');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 const express = require('express');
 const mongoose = require('mongoose');
@@ -42,6 +43,20 @@ const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/billin
 app.use(cors({ origin: true, credentials: true }));
 app.use(express.json());
 app.use(morgan('dev'));
+
+// Ensure local uploads directory exists & serve uploaded assets with CORS
+const uploadsRootDir = path.join(__dirname, '../uploads');
+const signaturesDir = path.join(uploadsRootDir, 'signatures');
+fs.mkdirSync(signaturesDir, { recursive: true });
+app.use(
+  '/uploads',
+  (req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    next();
+  },
+  express.static(uploadsRootDir)
+);
 
 // Routes
 app.use('/api/auth', authRoutes);
