@@ -4,6 +4,7 @@ const Plan = require('../models/Plan');
 const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const GlobalSetting = require('../models/GlobalSetting');
+const DemoRequest = require('../models/DemoRequest');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, notifySuperAdminNewStore } = require('../utils/emailService');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
@@ -26,13 +27,14 @@ async function resolveAppLinks() {
   return { appDownloadUrl, adminWebUrl };
 }
 
-// 1. PUBLIC: List active subscription plans & public app download links
+// 1. PUBLIC: List active subscription plans, app links & WhatsApp contact details
 exports.getPublicPlans = async (req, res) => {
   try {
-    const [plans, links, rzpCreds] = await Promise.all([
+    const [plans, links, rzpCreds, globalSetting] = await Promise.all([
       Plan.find({ isActive: true }).sort({ sortOrder: 1, price: 1 }).lean(),
       resolveAppLinks(),
       resolveRazorpayCredentials(),
+      GlobalSetting.findOne().select('salesWhatsAppNumber supportWhatsAppNumber supportCallNumber supportEmail').lean(),
     ]);
 
     return res.json({
@@ -40,9 +42,45 @@ exports.getPublicPlans = async (req, res) => {
       data: plans.map((p) => ({ ...p, id: p._id })),
       razorpayKeyId: rzpCreds.keyId || '',
       links,
+      contact: {
+        whatsappNumber: (globalSetting?.salesWhatsAppNumber || globalSetting?.supportWhatsAppNumber || '').trim(),
+        callNumber: (globalSetting?.supportCallNumber || '').trim(),
+        email: (globalSetting?.supportEmail || '').trim(),
+      },
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to load plans' });
+  }
+};
+
+// 1B. PUBLIC: Submit Book Demo request (saved for Super Admin)
+exports.bookDemo = async (req, res) => {
+  try {
+    const { name, phone, businessName = '', note = '' } = req.body || {};
+    if (!name || !String(name).trim()) {
+      return res.status(400).json({ success: false, error: 'Please enter your name' });
+    }
+    const cleanDigits = String(phone || '').replace(/\D/g, '');
+    if (cleanDigits.length < 10) {
+      return res.status(400).json({ success: false, error: 'Please enter a valid 10-digit mobile / WhatsApp number' });
+    }
+
+    const demo = await DemoRequest.create({
+      name: String(name).trim(),
+      phone: String(phone).trim(),
+      businessName: String(businessName || '').trim(),
+      note: String(note || '').trim(),
+      source: 'WEBSITE',
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: 'Demo request submitted! Hamari team aapse jaldi contact karegi.',
+      data: { id: demo._id, name: demo.name, phone: demo.phone },
+    });
+  } catch (error) {
+    console.error('bookDemo error:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Failed to submit demo request' });
   }
 };
 

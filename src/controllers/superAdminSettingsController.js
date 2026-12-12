@@ -3,12 +3,9 @@ const cache = require('../utils/cache');
 
 function serializeSettingsForSuperAdmin(settings) {
   const obj = settings.toObject ? settings.toObject() : { ...settings };
-  const hasRazorpaySecret = Boolean(obj.razorpayKeySecret && obj.razorpayKeySecret.trim());
+  delete obj.razorpayKeyId;
   delete obj.razorpayKeySecret;
-  return {
-    ...obj,
-    hasRazorpaySecret,
-  };
+  return obj;
 }
 
 // GET Global Settings (fetch or init)
@@ -47,8 +44,10 @@ exports.updateGlobalSettings = async (req, res) => {
       maintenanceMode,
       appDownloadUrl,
       adminWebUrl,
-      razorpayKeyId,
-      razorpayKeySecret,
+      salesWhatsAppNumber,
+      supportWhatsAppNumber,
+      supportCallNumber,
+      supportEmail,
     } = req.body;
 
     let settings = await GlobalSetting.findOne();
@@ -63,10 +62,10 @@ exports.updateGlobalSettings = async (req, res) => {
     if (maintenanceMode !== undefined) settings.maintenanceMode = Boolean(maintenanceMode);
     if (appDownloadUrl !== undefined) settings.appDownloadUrl = String(appDownloadUrl).trim();
     if (adminWebUrl !== undefined) settings.adminWebUrl = String(adminWebUrl).trim();
-    if (razorpayKeyId !== undefined) settings.razorpayKeyId = String(razorpayKeyId).trim();
-    if (razorpayKeySecret !== undefined && String(razorpayKeySecret).trim()) {
-      settings.razorpayKeySecret = String(razorpayKeySecret).trim();
-    }
+    if (salesWhatsAppNumber !== undefined) settings.salesWhatsAppNumber = String(salesWhatsAppNumber).trim();
+    if (supportWhatsAppNumber !== undefined) settings.supportWhatsAppNumber = String(supportWhatsAppNumber).trim();
+    if (supportCallNumber !== undefined) settings.supportCallNumber = String(supportCallNumber).trim();
+    if (supportEmail !== undefined) settings.supportEmail = String(supportEmail).trim();
 
     await settings.save();
     await cache.flush();

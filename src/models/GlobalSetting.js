@@ -23,6 +23,26 @@ const globalSettingSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    salesWhatsAppNumber: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    supportWhatsAppNumber: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    supportCallNumber: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    supportEmail: {
+      type: String,
+      default: 'support@billingpos.com',
+      trim: true,
+    },
     razorpayKeyId: {
       type: String,
       default: '',

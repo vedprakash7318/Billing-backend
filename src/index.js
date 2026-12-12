@@ -30,6 +30,7 @@ const superAdminSettingsRoutes = require('./routes/superAdminSettingsRoutes');
 const superAdminAddOnRoutes = require('./routes/superAdminAddOnRoutes');
 const adminTicketRoutes = require('./routes/adminTicketRoutes');
 const superAdminTicketRoutes = require('./routes/superAdminTicketRoutes');
+const superAdminDemoRoutes = require('./routes/superAdminDemoRoutes');
 const publicPurchaseRoutes = require('./routes/publicPurchaseRoutes');
 const webhookRoutes = require('./routes/webhookRoutes');
 const invoiceController = require('./controllers/invoiceController');
@@ -75,6 +76,7 @@ app.use('/api/super-admin/settings', superAdminSettingsRoutes);
 app.use('/api/super-admin/addons', superAdminAddOnRoutes);
 app.use('/api/admin/tickets', adminTicketRoutes);
 app.use('/api/super-admin/tickets', superAdminTicketRoutes);
+app.use('/api/super-admin/demos', superAdminDemoRoutes);
 app.use('/api/public', publicPurchaseRoutes);
 app.use('/api/webhooks', webhookRoutes);
 

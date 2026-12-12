@@ -60,7 +60,15 @@ exports.getClientCategories = async (req, res) => {
         label: c.label,
       }));
 
-    return res.json({ success: true, data: categories });
+    return res.json({
+      success: true,
+      data: categories,
+      supportContact: {
+        whatsappNumber: (settings.supportWhatsAppNumber || settings.salesWhatsAppNumber || '').trim(),
+        callNumber: (settings.supportCallNumber || '').trim(),
+        email: (settings.supportEmail || 'support@billingpos.com').trim(),
+      },
+    });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message || 'Failed to load categories' });
   }
