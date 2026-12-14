@@ -6,6 +6,7 @@ const Plan = require('../models/Plan');
 const Subscription = require('../models/Subscription');
 const AuditLog = require('../models/AuditLog');
 const AddOnOrder = require('../models/AddOnOrder');
+const PaymentRecord = require('../models/PaymentRecord');
 const cache = require('../utils/cache');
 const { calculateSubscriptionDates } = require('../utils/duration');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
@@ -26,6 +27,7 @@ exports.getTenants = async (req, res) => {
     const search = req.query.search ? req.query.search.trim() : '';
     const status = req.query.status;
     const planId = req.query.planId;
+    const autoPay = req.query.autoPay;
     const sortBy = req.query.sortBy || 'createdAt';
     const sortOrder = req.query.sortOrder === 'asc' ? 1 : -1;
 
@@ -33,6 +35,15 @@ exports.getTenants = async (req, res) => {
 
     if (status && status !== 'ALL') {
       filter.status = status;
+    }
+
+    if (autoPay === 'ACTIVE') {
+      filter.isAutoPayEnabled = true;
+      filter.autoPayStatus = 'ACTIVE';
+    } else if (autoPay === 'OFF') {
+      filter.isAutoPayEnabled = { $ne: true };
+    } else if (autoPay === 'CANCELLED') {
+      filter.autoPayStatus = 'CANCELLED';
     }
 
     if (planId && planId !== 'ALL' && mongoose.Types.ObjectId.isValid(planId)) {
@@ -127,14 +138,20 @@ exports.getTenantById = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Tenant not found' });
     }
 
-    const subscriptions = await Subscription.find({ tenant: tenant._id })
-      .sort({ createdAt: -1 })
-      .populate('plan')
-      .lean();
+    const [subscriptions, payments] = await Promise.all([
+      Subscription.find({ tenant: tenant._id })
+        .sort({ createdAt: -1 })
+        .populate('plan')
+        .lean(),
+      PaymentRecord.find({ tenant: tenant._id })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean(),
+    ]);
 
     return res.json({
       success: true,
-      data: { ...tenant, id: tenant._id, subscriptions },
+      data: { ...tenant, id: tenant._id, subscriptions, payments },
     });
   } catch (error) {
     console.error('getTenantById error:', error);

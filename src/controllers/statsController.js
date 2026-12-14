@@ -1,6 +1,7 @@
 const Tenant = require('../models/Tenant');
 const Plan = require('../models/Plan');
 const Subscription = require('../models/Subscription');
+const PaymentRecord = require('../models/PaymentRecord');
 
 exports.getStats = async (req, res) => {
   try {
@@ -17,6 +18,8 @@ exports.getStats = async (req, res) => {
       recentTenants,
       expiringSoon,
       paidSubscriptions,
+      autoPayActiveCount,
+      totalPaymentRecords,
     ] = await Promise.all([
       Tenant.countDocuments(),
       Tenant.countDocuments({ status: 'ACTIVE' }),
@@ -43,6 +46,8 @@ exports.getStats = async (req, res) => {
         .populate('plan', 'name')
         .lean(),
       Subscription.find({ paymentStatus: 'PAID' }).select('amountPaid').lean(),
+      Tenant.countDocuments({ isAutoPayEnabled: true, autoPayStatus: 'ACTIVE' }),
+      PaymentRecord.countDocuments({ status: 'SUCCESS' }),
     ]);
 
     const totalRevenue = paidSubscriptions.reduce((sum, s) => sum + (s.amountPaid || 0), 0);
@@ -78,6 +83,8 @@ exports.getStats = async (req, res) => {
         suspendedTenants,
         totalPlans,
         totalRevenue,
+        autoPayActiveCount,
+        totalPaymentRecords,
         recentTenants: formattedRecentTenants,
         expiringSoon: expiringSoon.map((s) => ({ ...s, id: s._id })),
         plansWithCount,

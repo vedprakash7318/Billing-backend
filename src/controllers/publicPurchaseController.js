@@ -7,6 +7,7 @@ const GlobalSetting = require('../models/GlobalSetting');
 const DemoRequest = require('../models/DemoRequest');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, notifySuperAdminNewStore } = require('../utils/emailService');
+const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 
 function validateSignupInput(body) {
@@ -250,6 +251,26 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       transactionRef: razorpay_payment_id,
       notes: `Self-serve Website Purchase (Order: ${razorpay_order_id}, Payment: ${razorpay_payment_id})`,
       performedBy: cleanEmail,
+    });
+
+    await recordPaymentEvent({
+      tenantId: tenant._id,
+      planId: plan._id,
+      subscriptionId: subscription._id,
+      businessName: tenant.businessName,
+      ownerName: ownerName.trim(),
+      email: cleanEmail,
+      phone: phone || '',
+      type: 'PLAN_PURCHASE',
+      status: 'SUCCESS',
+      amount: plan.price,
+      currency: plan.currency || 'INR',
+      paymentMethod: 'RAZORPAY',
+      planName: plan.name,
+      razorpayPaymentId: razorpay_payment_id,
+      razorpayOrderId: razorpay_order_id,
+      verifiedVia: 'SIGNATURE',
+      notes: 'Website Self-Serve Store Activation',
     });
 
     const links = await resolveAppLinks();

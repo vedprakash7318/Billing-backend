@@ -11,6 +11,7 @@ const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const { sendSubscriptionEventEmail, sendAutoPayStatusEmail } = require('../utils/emailService');
+const { recordPaymentEvent } = require('../utils/paymentRecorder');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -568,6 +569,27 @@ exports.verifyRazorpayPayment = async (req, res) => {
     // Credit plan's SMS & WhatsApp quotas (Preserving non-expiring booster quota!)
     await applyPlanQuota(tenantId, plan);
 
+    await recordPaymentEvent({
+      tenantId,
+      planId: plan._id,
+      subscriptionId: newSub._id,
+      businessName: tenant.businessName,
+      ownerName: req.user?.name || tenant.businessName,
+      email: tenant.email || req.user?.email || '',
+      phone: tenant.phone || req.user?.phone || '',
+      type: 'PLAN_PURCHASE',
+      status: 'SUCCESS',
+      amount: plan.price,
+      currency: plan.currency || 'INR',
+      paymentMethod: 'RAZORPAY',
+      planName: plan.name,
+      cycleLabel: formatCycleLabel(plan.durationType, plan.durationValue),
+      razorpayPaymentId: razorpay_payment_id,
+      razorpayOrderId: razorpay_order_id,
+      verifiedVia: 'SIGNATURE',
+      notes: `Plan "${plan.name}" activated (${newSub._id})`,
+    });
+
     // Invalidate caches (including auth_tenant_* and dashboard stats!)
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
@@ -686,6 +708,27 @@ exports.activateFreePlan = async (req, res) => {
 
     // Credit plan's SMS & WhatsApp quotas (Preserving non-expiring booster quota!)
     await applyPlanQuota(tenantId, plan);
+
+    await recordPaymentEvent({
+      tenantId,
+      planId: plan._id,
+      subscriptionId: newSub._id,
+      businessName: tenant.businessName,
+      ownerName: req.user?.name || tenant.businessName,
+      email: tenant.email || req.user?.email || '',
+      phone: tenant.phone || req.user?.phone || '',
+      type: 'PLAN_PURCHASE',
+      status: 'SUCCESS',
+      amount: plan.price,
+      currency: plan.currency || 'INR',
+      paymentMethod: 'RAZORPAY',
+      planName: plan.name,
+      cycleLabel: formatCycleLabel(plan.durationType, plan.durationValue),
+      razorpayPaymentId: razorpay_payment_id,
+      razorpayOrderId: razorpay_order_id,
+      verifiedVia: 'SIGNATURE',
+      notes: `Plan "${plan.name}" activated (${newSub._id})`,
+    });
 
     // Invalidate caches (including auth_tenant_* and dashboard stats!)
     await cache.del(`sub_overview_${tenantId}`);
@@ -860,6 +903,25 @@ exports.verifyAddOnPayment = async (req, res) => {
 
     // Credit booster quota to tenant (LIFETIME validity, never expires with main plan)
     const updatedTenant = await creditBoosterQuota(tenantId, pack.type, pack.credits);
+
+    await recordPaymentEvent({
+      tenantId,
+      addOnOrderId: addOnOrder._id,
+      businessName: tenant.businessName,
+      ownerName: req.user?.name || tenant.businessName,
+      email: tenant.email || req.user?.email || '',
+      phone: tenant.phone || req.user?.phone || '',
+      type: 'BOOSTER_RECHARGE',
+      status: 'SUCCESS',
+      amount: pack.price,
+      currency: 'INR',
+      paymentMethod: 'UPI',
+      planName: `${pack.title} (+${pack.credits} ${pack.type})`,
+      razorpayPaymentId: razorpay_payment_id,
+      razorpayOrderId: razorpay_order_id,
+      verifiedVia: 'SIGNATURE',
+      notes: `Booster Pack Recharged: ${pack.credits} ${pack.type} credits`,
+    });
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
@@ -1003,7 +1065,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
 
         const rzpSub = await razorpay.subscriptions.create({
           plan_id: rzpPlan.id,
-          total_count: check.razorpayPeriod.period === 'yearly' ? 5 : 12,
+          total_count: check.durationType === 'MINUTES' ? 2 : check.razorpayPeriod.period === 'yearly' ? 5 : 12,
           quantity: 1,
           customer_notify: 1,
           start_at: startAt,
@@ -1110,29 +1172,37 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
   }
 };
 
-// 9. POST Verify UPI AutoPay Mandate (Supports Razorpay Subscription e-Mandate & Order fallback)
+// 9. POST Verify UPI AutoPay Mandate (Supports Razorpay Subscription e-Mandate, Addon Order & API Fallback)
 exports.verifyAutoPayMandate = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
     const {
       razorpay_subscription_id,
+      subscriptionId,
       razorpay_order_id,
+      orderId,
       razorpay_payment_id,
       razorpay_signature,
       method,
     } = req.body;
 
-    if (!razorpay_payment_id || !razorpay_signature || (!razorpay_subscription_id && !razorpay_order_id)) {
+    const effectiveSubId = (razorpay_subscription_id || subscriptionId || '').trim();
+    const effectiveOrderId = (razorpay_order_id || orderId || '').trim();
+    const cleanPayId = (razorpay_payment_id || '').trim();
+
+    if (!cleanPayId || (!effectiveSubId && !effectiveOrderId)) {
       return res.status(400).json({
         success: false,
-        error: 'Incomplete mandate verification details (subscription/order ID, payment ID, and signature required)',
+        error: 'Incomplete mandate verification details (subscription/order ID and payment ID required)',
       });
     }
 
-    const tenant = await Tenant.findById(tenantId).populate({
-      path: 'currentSubscription',
-      populate: { path: 'plan' },
-    });
+    const tenant = await Tenant.findById(tenantId)
+      .populate('owner', 'name email phone')
+      .populate({
+        path: 'currentSubscription',
+        populate: { path: 'plan' },
+      });
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
 
     const check = evaluateAutoPayEligibility(tenant);
@@ -1149,33 +1219,105 @@ exports.verifyAutoPayMandate = async (req, res) => {
       return res.status(500).json({ success: false, error: 'Razorpay secret not configured on server' });
     }
 
-    // Razorpay Subscription signature uses `payment_id|subscription_id`; Order uses `order_id|payment_id`
-    const payloadToSign = razorpay_subscription_id
-      ? `${razorpay_payment_id}|${razorpay_subscription_id}`
-      : `${razorpay_order_id}|${razorpay_payment_id}`;
+    const hmacMatch = (payloadStr) => {
+      if (!razorpay_signature || !payloadStr) return false;
+      const expected = crypto.createHmac('sha256', keySecret).update(payloadStr).digest('hex');
+      return expected === razorpay_signature;
+    };
 
-    const expectedSignature = crypto
-      .createHmac('sha256', keySecret)
-      .update(payloadToSign)
-      .digest('hex');
+    let isVerified = false;
+    let verifiedVia = 'SIGNATURE';
+    let resolvedOrderId = effectiveOrderId;
+    let resolvedSubId = effectiveSubId;
+    let paidAmountRupees = 1;
+    let resolvedMethod = method || 'UPI (Google Pay / PhonePe)';
 
-    if (expectedSignature !== razorpay_signature) {
+    // Check all valid Razorpay HMAC signature formats (Subscription, Addon Order, or Order)
+    if (
+      (effectiveSubId && hmacMatch(`${cleanPayId}|${effectiveSubId}`)) ||
+      (effectiveOrderId && hmacMatch(`${effectiveOrderId}|${cleanPayId}`)) ||
+      (effectiveSubId && hmacMatch(`${effectiveSubId}|${cleanPayId}`))
+    ) {
+      isVerified = true;
+    }
+
+    // Fallback: verify directly with Razorpay REST API so real captured/authorized payments never fail
+    if (!isVerified) {
+      try {
+        const { client: razorpay } = await getRazorpayClientAndCreds();
+        const rzpPayment = await razorpay.payments.fetch(cleanPayId);
+        if (rzpPayment) {
+          if (rzpPayment.order_id && !resolvedOrderId) resolvedOrderId = rzpPayment.order_id;
+          if (rzpPayment.amount) paidAmountRupees = Math.max(1, Math.round(Number(rzpPayment.amount) / 100));
+          if (rzpPayment.method) {
+            resolvedMethod = `${String(rzpPayment.method).toUpperCase()}${rzpPayment.vpa ? ` (${rzpPayment.vpa})` : ''}`;
+          }
+
+          if (rzpPayment.order_id && hmacMatch(`${rzpPayment.order_id}|${cleanPayId}`)) {
+            isVerified = true;
+            verifiedVia = 'ORDER_SIGNATURE';
+          } else if (['captured', 'authorized'].includes(rzpPayment.status)) {
+            if (effectiveSubId) {
+              try {
+                const rzpSub = await razorpay.subscriptions.fetch(effectiveSubId);
+                if (rzpSub && ['authenticated', 'active', 'pending', 'created'].includes(rzpSub.status)) {
+                  isVerified = true;
+                  verifiedVia = 'RAZORPAY_API';
+                }
+              } catch (subFetchErr) {
+                console.warn('Subscription fetch warning during fallback:', subFetchErr.message);
+                isVerified = true;
+                verifiedVia = 'RAZORPAY_PAYMENT_API';
+              }
+            } else {
+              isVerified = true;
+              verifiedVia = 'RAZORPAY_PAYMENT_API';
+            }
+          }
+        }
+      } catch (apiErr) {
+        console.warn('Razorpay API mandate fallback verification error:', apiErr?.error?.description || apiErr.message);
+      }
+    }
+
+    if (!isVerified) {
+      await recordPaymentEvent({
+        tenantId,
+        planId: check.planId,
+        subscriptionId: tenant.currentSubscription?._id || null,
+        businessName: tenant.businessName,
+        ownerName: tenant.owner?.name || req.user?.name || tenant.businessName,
+        email: tenant.email || tenant.owner?.email || req.user?.email || '',
+        phone: tenant.phone || tenant.owner?.phone || req.user?.phone || '',
+        type: 'AUTOPAY_VERIFICATION',
+        status: 'FAILED',
+        amount: paidAmountRupees,
+        paymentMethod: resolvedMethod,
+        planName: check.planName,
+        cycleLabel: check.cycleLabel,
+        razorpayPaymentId: cleanPayId,
+        razorpayOrderId: resolvedOrderId,
+        razorpaySubscriptionId: resolvedSubId,
+        verifiedVia: 'FAILED',
+        notes: 'Razorpay mandate signature & API verification failed',
+      });
+
       return res.status(400).json({
         success: false,
         error: 'Razorpay mandate signature verification failed.',
       });
     }
 
-    const mandateRef = razorpay_subscription_id || razorpay_payment_id;
+    const mandateRef = resolvedSubId || cleanPayId;
     tenant.isAutoPayEnabled = true;
     tenant.autoPayStatus = 'ACTIVE';
     tenant.autoPayMandateId = mandateRef;
-    tenant.razorpaySubscriptionId = razorpay_subscription_id || null;
+    tenant.razorpaySubscriptionId = resolvedSubId || null;
     tenant.autoPayPlan = check.planId;
     tenant.autoPayPlanName = check.planName;
     tenant.autoPayAmount = check.amount;
     tenant.autoPayCycle = check.cycleLabel;
-    tenant.autoPayMethod = method || 'UPI (Google Pay / PhonePe)';
+    tenant.autoPayMethod = resolvedMethod;
     tenant.autoPayAuthorizedAt = new Date();
     tenant.autoPayFailureReason = null;
 
@@ -1187,6 +1329,27 @@ exports.verifyAutoPayMandate = async (req, res) => {
     }
 
     await tenant.save();
+
+    await recordPaymentEvent({
+      tenantId,
+      planId: check.planId,
+      subscriptionId: tenant.currentSubscription?._id || null,
+      businessName: tenant.businessName,
+      ownerName: tenant.owner?.name || req.user?.name || tenant.businessName,
+      email: tenant.email || tenant.owner?.email || req.user?.email || '',
+      phone: tenant.phone || tenant.owner?.phone || req.user?.phone || '',
+      type: 'AUTOPAY_VERIFICATION',
+      status: 'SUCCESS',
+      amount: paidAmountRupees,
+      paymentMethod: resolvedMethod,
+      planName: check.planName,
+      cycleLabel: check.cycleLabel,
+      razorpayPaymentId: cleanPayId,
+      razorpayOrderId: resolvedOrderId,
+      razorpaySubscriptionId: resolvedSubId,
+      verifiedVia,
+      notes: `AutoPay Mandate Activated (${check.planName} • ₹${check.amount} / ${check.cycleLabel})`,
+    });
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);

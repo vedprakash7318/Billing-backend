@@ -7,6 +7,7 @@ const { applyPlanQuota } = require('../utils/quotaHelper');
 const cache = require('../utils/cache');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const { sendAutoPayStatusEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
+const { recordPaymentEvent } = require('../utils/paymentRecorder');
 
 exports.handleRazorpayWebhook = async (req, res) => {
   try {
@@ -65,6 +66,26 @@ exports.handleRazorpayWebhook = async (req, res) => {
           tenant.autoPayFailureReason = `Mandate cancelled or revoked on UPI / Bank platform (${event})`;
           await tenant.save();
 
+          await recordPaymentEvent({
+            tenantId: tenant._id,
+            planId: plan._id,
+            subscriptionId: newSub._id,
+            businessName: tenant.businessName,
+            ownerName: tenant.businessName,
+            email: tenant.email || '',
+            phone: tenant.phone || '',
+            type: 'AUTOPAY_RENEWAL',
+            status: 'SUCCESS',
+            amount: plan.price,
+            paymentMethod: 'UPI AutoPay',
+            planName: plan.name,
+            razorpayPaymentId: payment.id,
+            razorpayOrderId: payment.order_id || '',
+            razorpaySubscriptionId: subId || '',
+            verifiedVia: 'WEBHOOK',
+            notes: `AutoPay Recurring Debit (${plan.name})`,
+          });
+
           if (tenant.currentSubscription) {
             await Subscription.findByIdAndUpdate(tenant.currentSubscription, {
               isAutoPayEnabled: false,
@@ -113,6 +134,26 @@ exports.handleRazorpayWebhook = async (req, res) => {
         tenant.autoPayStatus = 'PAYMENT_FAILED';
         tenant.autoPayFailureReason = payment?.error_description || 'Payment debit failed on due date';
         await tenant.save();
+
+        await recordPaymentEvent({
+          tenantId: tenant._id,
+          planId: tenant.autoPayPlan || null,
+          businessName: tenant.businessName,
+          ownerName: tenant.businessName,
+          email: tenant.email || '',
+          phone: tenant.phone || '',
+          type: 'AUTOPAY_RENEWAL',
+          status: 'FAILED',
+          amount: payment?.amount ? Number(payment.amount) / 100 : (tenant.autoPayAmount || 0),
+          paymentMethod: tenant.autoPayMethod || 'UPI AutoPay',
+          planName: tenant.autoPayPlanName || '',
+          cycleLabel: tenant.autoPayCycle || '',
+          razorpayPaymentId: paymentId || '',
+          razorpayOrderId: payment?.order_id || '',
+          razorpaySubscriptionId: subId || '',
+          verifiedVia: 'WEBHOOK',
+          notes: tenant.autoPayFailureReason,
+        });
         await cache.del(`sub_overview_${tenant._id}`);
         await cache.del(`stats_${tenant._id}`);
         await invalidateTenantAuthCache(tenant._id, tenant.owner);
@@ -138,8 +179,13 @@ exports.handleRazorpayWebhook = async (req, res) => {
       const subId = subEntity?.id;
       const subNotes = subEntity?.notes || {};
       const notes = { ...subNotes, ...(payment?.notes || {}) };
+      const isInitialVerificationCharge =
+        event !== 'subscription.charged' &&
+        (notes.type === 'UPI_AUTOPAY_MANDATE' ||
+          (notes.authAmount === '1' && Number(payment?.amount) === 100 && subEntity?.status !== 'active'));
       const isRenewalEvent =
-        notes.type === 'AUTOPAY_RENEWAL' || event === 'subscription.charged';
+        !isInitialVerificationCharge &&
+        (notes.type === 'AUTOPAY_RENEWAL' || event === 'subscription.charged');
 
       if (isRenewalEvent && payment?.id) {
         // Idempotency guard so webhook retries never stack double days
@@ -202,6 +248,26 @@ exports.handleRazorpayWebhook = async (req, res) => {
           tenant.autoPayAmount = plan.price;
 
           await tenant.save();
+
+          await recordPaymentEvent({
+            tenantId: tenant._id,
+            planId: plan._id,
+            subscriptionId: newSub._id,
+            businessName: tenant.businessName,
+            ownerName: tenant.businessName,
+            email: tenant.email || '',
+            phone: tenant.phone || '',
+            type: 'AUTOPAY_RENEWAL',
+            status: 'SUCCESS',
+            amount: plan.price,
+            paymentMethod: 'UPI AutoPay',
+            planName: plan.name,
+            razorpayPaymentId: payment.id,
+            razorpayOrderId: payment.order_id || '',
+            razorpaySubscriptionId: subId || '',
+            verifiedVia: 'WEBHOOK',
+            notes: `AutoPay Recurring Debit (${plan.name})`,
+          });
 
           // Apply plan quotas while preserving lifetime booster credits
           await applyPlanQuota(tenant._id, plan);
