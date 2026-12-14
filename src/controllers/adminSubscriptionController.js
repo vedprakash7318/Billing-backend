@@ -997,7 +997,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           },
         });
 
-        const minStartUnix = Math.floor(Date.now() / 1000) + 120;
+        const minStartUnix = Math.floor(Date.now() / 1000) + 600;
         const expiryUnix = Math.floor(new Date(currentSub.endDate).getTime() / 1000);
         const startAt = Math.max(minStartUnix, expiryUnix);
 
@@ -1007,12 +1007,24 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           quantity: 1,
           customer_notify: 1,
           start_at: startAt,
+          // Explicit ₹1 (100 paise) addon replaces Razorpay's default ₹5 future-start auth fee
+          // so ₹1 plans never fail with "Payment amount exceeds the maximum amount allowed."
+          addons: [
+            {
+              item: {
+                name: 'UPI AutoPay Mandate Verification',
+                amount: 100,
+                currency: plan.currency || 'INR',
+              },
+            },
+          ],
           notes: {
             type: 'AUTOPAY_RENEWAL',
             tenantId: tenantId.toString(),
             storeName: tenant.businessName,
             planId: plan._id.toString(),
             planName: plan.name,
+            authAmount: '1',
             amount: String(check.amount),
             cycle: check.cycleLabel,
           },
@@ -1023,7 +1035,8 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           mode: 'SUBSCRIPTION',
           subscriptionId: rzpSub.id,
           razorpayPlanId: rzpPlan.id,
-          amount: amountInPaise,
+          amount: 100,
+          authAmount: 1,
           displayAmount: check.amount,
           cycleLabel: check.cycleLabel,
           nextDebitDate: currentSub.endDate,
