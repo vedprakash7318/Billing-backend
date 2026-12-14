@@ -1003,7 +1003,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
 
         const rzpSub = await razorpay.subscriptions.create({
           plan_id: rzpPlan.id,
-          total_count: check.razorpayPeriod.period === 'yearly' ? 10 : 60,
+          total_count: check.razorpayPeriod.period === 'yearly' ? 5 : 12,
           quantity: 1,
           customer_notify: 1,
           start_at: startAt,
@@ -1046,9 +1046,10 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
       }
     }
 
-    // Fallback Order Mandate if period is non-standard or Subscriptions API unavailable
+    // Fallback Order Mandate: charge only ₹1 (100 paise) for UPI AutoPay verification
+    const verifyAmountInPaise = 100;
     const options = {
-      amount: amountInPaise,
+      amount: verifyAmountInPaise,
       currency: plan.currency || 'INR',
       receipt: `mandate_${tenantId.toString().slice(-6)}_${Date.now().toString().slice(-6)}`,
       notes: {
@@ -1057,6 +1058,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
         storeName: tenant.businessName,
         planId: plan._id.toString(),
         planName: plan.name,
+        authAmount: '1',
         recurringAmount: String(check.amount),
         cycle: check.cycleLabel,
       },
