@@ -43,7 +43,15 @@ const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/billin
 
 // Middlewares
 app.use(cors({ origin: true, credentials: true }));
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      if (req.originalUrl && req.originalUrl.startsWith('/api/webhooks')) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 app.use(morgan('dev'));
 
 // Ensure local uploads directory exists & serve uploaded assets with CORS

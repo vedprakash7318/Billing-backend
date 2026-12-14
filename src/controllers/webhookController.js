@@ -6,8 +6,9 @@ const { calculateSubscriptionDates } = require('../utils/duration');
 const { applyPlanQuota } = require('../utils/quotaHelper');
 const cache = require('../utils/cache');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
-const { sendAutoPayStatusEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
+const { sendAutoPayStatusEmail } = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
+const { processAutoPayRenewal } = require('../utils/autoPayRenewalHelper');
 
 exports.handleRazorpayWebhook = async (req, res) => {
   try {
@@ -18,9 +19,10 @@ exports.handleRazorpayWebhook = async (req, res) => {
       if (!signature) {
         return res.status(401).json({ success: false, error: 'Missing webhook signature' });
       }
+      const payloadData = req.rawBody ? req.rawBody : JSON.stringify(req.body);
       const expected = crypto
         .createHmac('sha256', webhookSecret)
-        .update(JSON.stringify(req.body))
+        .update(payloadData)
         .digest('hex');
       if (expected !== signature) {
         return res.status(401).json({ success: false, error: 'Invalid webhook signature' });
@@ -188,108 +190,20 @@ exports.handleRazorpayWebhook = async (req, res) => {
         (notes.type === 'AUTOPAY_RENEWAL' || event === 'subscription.charged');
 
       if (isRenewalEvent && payment?.id) {
-        // Idempotency guard so webhook retries never stack double days
-        const alreadyRecorded = await Subscription.findOne({ transactionRef: payment.id }).lean();
-        if (alreadyRecorded) {
-          return res.status(200).json({ status: 'already_processed' });
+        const result = await processAutoPayRenewal({
+          tenantId: notes.tenantId || null,
+          subId: subId || null,
+          paymentId: payment.id,
+          orderId: payment.order_id || '',
+          amountInPaise: payment.amount,
+          planId: notes.planId || null,
+          source: 'WEBHOOK',
+        });
+        if (!result.renewed && (result.reason === 'already_processed' || result.reason === 'ignored_mandate_cancelled')) {
+          return res.status(200).json({ status: result.reason });
         }
-
-        const tenant = notes.tenantId
-          ? await Tenant.findById(notes.tenantId).populate('currentSubscription')
-          : subId
-            ? await Tenant.findOne({ razorpaySubscriptionId: subId }).populate('currentSubscription')
-            : null;
-        const resolvedPlanId = notes.planId || tenant?.autoPayPlan;
-        const plan = resolvedPlanId ? await Plan.findById(resolvedPlanId) : null;
-
-        if (tenant && plan) {
-          // Strict cancellation rule: do not auto-extend if admin cancelled AutoPay
-          if (!tenant.isAutoPayEnabled && tenant.autoPayStatus === 'CANCELLED') {
-            return res.status(200).json({ status: 'ignored_mandate_cancelled' });
-          }
-
-          const now = new Date();
-          let baseDate = now;
-          if (tenant.currentSubscription && tenant.currentSubscription.endDate) {
-            const curEnd = new Date(tenant.currentSubscription.endDate);
-            if (curEnd > now) baseDate = curEnd;
-          }
-
-          const { endDate, durationDays } = calculateSubscriptionDates(
-            plan.durationType,
-            plan.durationValue,
-            baseDate
-          );
-
-          const newSub = await Subscription.create({
-            tenant: tenant._id,
-            plan: plan._id,
-            startDate: now,
-            endDate,
-            status: 'ACTIVE',
-            paymentStatus: 'PAID',
-            amountPaid: plan.price,
-            planDays: durationDays,
-            paymentMethod: 'UPI',
-            isAutoPayEnabled: true,
-            autoPayMandateId: tenant.autoPayMandateId || payment.id,
-            transactionRef: payment.id,
-            notes: `AutoPay Recurring Debit: ${payment.id} on ${now.toLocaleDateString('en-IN')}`,
-          });
-
-          tenant.currentSubscription = newSub._id;
-          tenant.status = 'ACTIVE';
-          tenant.isAutoPayEnabled = true;
-          tenant.autoPayStatus = 'ACTIVE';
-          tenant.autoPayFailureReason = null;
-          if (subId) tenant.razorpaySubscriptionId = subId;
-          tenant.autoPayPlan = plan._id;
-          tenant.autoPayPlanName = plan.name;
-          tenant.autoPayAmount = plan.price;
-
-          await tenant.save();
-
-          await recordPaymentEvent({
-            tenantId: tenant._id,
-            planId: plan._id,
-            subscriptionId: newSub._id,
-            businessName: tenant.businessName,
-            ownerName: tenant.businessName,
-            email: tenant.email || '',
-            phone: tenant.phone || '',
-            type: 'AUTOPAY_RENEWAL',
-            status: 'SUCCESS',
-            amount: plan.price,
-            paymentMethod: 'UPI AutoPay',
-            planName: plan.name,
-            razorpayPaymentId: payment.id,
-            razorpayOrderId: payment.order_id || '',
-            razorpaySubscriptionId: subId || '',
-            verifiedVia: 'WEBHOOK',
-            notes: `AutoPay Recurring Debit (${plan.name})`,
-          });
-
-          // Apply plan quotas while preserving lifetime booster credits
-          await applyPlanQuota(tenant._id, plan);
-          await cache.del(`sub_overview_${tenant._id}`);
-          await cache.del(`stats_${tenant._id}`);
-          await invalidateTenantAuthCache(tenant._id, tenant.owner);
-          if (tenant.email) {
-            sendSubscriptionEventEmail({
-              toEmail: tenant.email,
-              ownerName: tenant.businessName,
-              businessName: tenant.businessName,
-              eventTitle: 'AutoPay Subscription Renewed',
-              summaryText: `Aapke UPI AutoPay mandate ke zariye ${plan.name} ka auto-renewal successfully complete ho gaya hai.`,
-              planName: plan.name,
-              amountPaid: plan.price,
-              endDate,
-              paymentMethod: 'UPI AutoPay',
-              paymentRef: payment.id,
-              notifySuperAdmin: true,
-            }).catch(() => {});
-          }
-          console.log(`[Webhook] Subscription successfully auto-renewed for: ${tenant.businessName}`);
+        if (result.renewed) {
+          console.log(`[Webhook] Subscription successfully auto-renewed via ${event} (Payment: ${payment.id})`);
         }
       }
     }

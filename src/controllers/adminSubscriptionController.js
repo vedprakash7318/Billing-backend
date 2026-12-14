@@ -12,6 +12,7 @@ const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../ut
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const { sendSubscriptionEventEmail, sendAutoPayStatusEmail } = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
+const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -214,7 +215,29 @@ exports.getSubscriptionOverview = async (req, res) => {
         .lean(),
     ]);
 
-    const sub = tenant?.currentSubscription;
+    let sub = tenant?.currentSubscription;
+    const subEndMs = sub?.endDate ? new Date(sub.endDate).getTime() : null;
+    if (
+      tenant?.isAutoPayEnabled &&
+      tenant?.autoPayStatus === 'ACTIVE' &&
+      tenant?.razorpaySubscriptionId &&
+      subEndMs &&
+      subEndMs <= Date.now()
+    ) {
+      const syncRes = await reconcileTenantAutoPayFromRazorpay(tenant);
+      if (syncRes?.renewedAny) {
+        const freshTenant = await Tenant.findById(tenantId)
+          .populate({
+            path: 'currentSubscription',
+            populate: { path: 'plan' },
+          })
+          .lean();
+        if (freshTenant) {
+          Object.assign(tenant, freshTenant);
+          sub = tenant?.currentSubscription;
+        }
+      }
+    }
     const autoPayCheck = evaluateAutoPayEligibility(tenant);
     let daysRemaining = null;
     let isExpired = false;
@@ -1059,7 +1082,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           },
         });
 
-        const minStartUnix = Math.floor(Date.now() / 1000) + 600;
+        const minStartUnix = Math.floor(Date.now() / 1000) + 180;
         const expiryUnix = Math.floor(new Date(currentSub.endDate).getTime() / 1000);
         const startAt = Math.max(minStartUnix, expiryUnix);
 

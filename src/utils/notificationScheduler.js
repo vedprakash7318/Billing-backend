@@ -6,6 +6,7 @@ const {
   sendAutoPayPreDebitReminderEmail,
   sendExpiryNotificationEmail,
 } = require('./emailService');
+const { reconcileTenantAutoPayFromRazorpay } = require('./autoPayRenewalHelper');
 
 const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -46,8 +47,15 @@ async function runSubscriptionAndAutoPayCheck() {
       const planName = sub.plan?.name || 'Subscription Plan';
       const toEmail = tenant.email;
 
-      // 1. Expired subscription handling
+      // 1. Expired subscription handling (first sync live Razorpay AutoPay renewal if mandate is active!)
       if (msLeft <= 0) {
+        if (tenant.isAutoPayEnabled && tenant.autoPayStatus === 'ACTIVE' && tenant.razorpaySubscriptionId) {
+          const syncRes = await reconcileTenantAutoPayFromRazorpay(tenant);
+          if (syncRes.renewedAny) {
+            continue;
+          }
+        }
+
         if (sub.status === 'ACTIVE' || sub.status === 'TRIAL' || tenant.status === 'ACTIVE' || tenant.status === 'TRIAL') {
           await Promise.all([
             Subscription.updateOne({ _id: sub._id }, { $set: { status: 'EXPIRED' } }),
