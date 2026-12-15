@@ -130,7 +130,8 @@ function evaluateAutoPayEligibility(tenant) {
   }
 
   const end = new Date(sub.endDate);
-  if (sub.status === 'EXPIRED' || tenant?.status === 'EXPIRED' || end <= now) {
+  const isAutoPayActive = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+  if (!isAutoPayActive && (sub.status === 'EXPIRED' || tenant?.status === 'EXPIRED' || end <= now)) {
     return {
       canSetup: false,
       code: 'SUBSCRIPTION_EXPIRED',
@@ -217,27 +218,39 @@ exports.getSubscriptionOverview = async (req, res) => {
 
     let sub = tenant?.currentSubscription;
     const subEndMs = sub?.endDate ? new Date(sub.endDate).getTime() : null;
+    const isAutoPayInitiallyActive =
+      Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
     if (
-      tenant?.isAutoPayEnabled &&
-      tenant?.autoPayStatus === 'ACTIVE' &&
+      isAutoPayInitiallyActive &&
       tenant?.razorpaySubscriptionId &&
       subEndMs &&
-      subEndMs <= Date.now()
+      subEndMs <= Date.now() + 24 * 60 * 60 * 1000
     ) {
-      const syncRes = await reconcileTenantAutoPayFromRazorpay(tenant);
-      if (syncRes?.renewedAny) {
-        const freshTenant = await Tenant.findById(tenantId)
-          .populate({
-            path: 'currentSubscription',
-            populate: { path: 'plan' },
-          })
-          .lean();
-        if (freshTenant) {
-          Object.assign(tenant, freshTenant);
-          sub = tenant?.currentSubscription;
-        }
+      await reconcileTenantAutoPayFromRazorpay(tenant);
+      const freshTenant = await Tenant.findById(tenantId)
+        .populate({
+          path: 'currentSubscription',
+          populate: { path: 'plan' },
+        })
+        .lean();
+      if (freshTenant) {
+        Object.assign(tenant, freshTenant);
+        sub = tenant?.currentSubscription;
       }
     }
+    const isAutoPayProtected =
+      Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+
+    if (isAutoPayProtected && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED')) {
+      await Promise.all([
+        Tenant.updateOne({ _id: tenantId }, { $set: { status: 'ACTIVE' } }),
+        Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
+        invalidateTenantAuthCache(tenantId, tenant.owner),
+      ]);
+      tenant.status = 'ACTIVE';
+      sub.status = 'ACTIVE';
+    }
+
     const autoPayCheck = evaluateAutoPayEligibility(tenant);
     let daysRemaining = null;
     let isExpired = false;
@@ -252,7 +265,12 @@ exports.getSubscriptionOverview = async (req, res) => {
       const msLeft = end.getTime() - now.getTime();
       daysRemaining = Math.ceil(msLeft / (1000 * 60 * 60 * 24));
 
-      if (msLeft <= 0 || sub.status === 'EXPIRED') {
+      if ((msLeft <= 0 || sub.status === 'EXPIRED') && isAutoPayProtected) {
+        isExpired = false;
+        canActivate = true;
+        daysRemaining = Math.max(0, daysRemaining);
+        stackedDisplay = 'AutoPay Active';
+      } else if (msLeft <= 0 || sub.status === 'EXPIRED') {
         isExpired = true;
         canActivate = true;
         daysRemaining = 0;
@@ -295,11 +313,14 @@ exports.getSubscriptionOverview = async (req, res) => {
             stackedPreviousDays: sub.stackedPreviousDays || 0,
             planDays: sub.planDays || 30,
             status: isExpired ? 'EXPIRED' : sub.status,
+            isExpired,
+            isAutoPayProtected,
             paymentStatus: sub.paymentStatus,
             canActivate: true,
             renewalOpenDate,
             renewalDaysLeft,
             isAutoPayEnabled: Boolean(tenant?.isAutoPayEnabled || sub.isAutoPayEnabled),
+            autoPayStatus: tenant?.autoPayStatus || (tenant?.isAutoPayEnabled ? 'ACTIVE' : 'INACTIVE'),
           }
         : null,
       canActivate: true,
@@ -1082,9 +1103,16 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           },
         });
 
+        // Schedule auto-debit slightly BEFORE expiry for multi-day plans so Razorpay PDN + charge settle before expiration
         const minStartUnix = Math.floor(Date.now() / 1000) + 180;
         const expiryUnix = Math.floor(new Date(currentSub.endDate).getTime() / 1000);
-        const startAt = Math.max(minStartUnix, expiryUnix);
+        const leadSeconds =
+          expiryUnix - Math.floor(Date.now() / 1000) > 3 * 86400
+            ? 86400
+            : expiryUnix - Math.floor(Date.now() / 1000) > 2 * 86400
+              ? 43200
+              : 0;
+        const startAt = Math.max(minStartUnix, expiryUnix - leadSeconds);
 
         const rzpSub = await razorpay.subscriptions.create({
           plan_id: rzpPlan.id,

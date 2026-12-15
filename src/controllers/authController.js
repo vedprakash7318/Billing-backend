@@ -15,6 +15,9 @@ function sanitizeTenantForStaff(tenant) {
     slug: tenant.slug,
     logo: tenant.logo || '',
     status: tenant.status,
+    isAutoPayEnabled: Boolean(tenant.isAutoPayEnabled),
+    autoPayStatus: tenant.autoPayStatus || 'INACTIVE',
+    currentSubscription: tenant.currentSubscription,
   };
 }
 
@@ -91,14 +94,26 @@ exports.clientAdminLogin = async (req, res) => {
         populate: { path: 'plan' },
       });
 
-      // RULE: Staff / Employee cannot login if subscription is expired
+      // RULE: Staff / Employee cannot login if subscription is expired (AutoPay active stores remain protected)
       const currentSub = tenant?.currentSubscription;
       const now = new Date();
+      const hasActiveAutoPay = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+      if (hasActiveAutoPay && tenant?.razorpaySubscriptionId && (!currentSub?.endDate || new Date(currentSub.endDate) <= now)) {
+        const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
+        await reconcileTenantAutoPayFromRazorpay(tenant);
+        tenant = await Tenant.findById(user.tenant).populate({
+          path: 'currentSubscription',
+          populate: { path: 'plan' },
+        });
+      }
+      const stillAutoPayActive = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+      const latestSub = tenant?.currentSubscription;
       const isExpired =
-        !currentSub ||
-        currentSub.status === 'EXPIRED' ||
-        tenant?.status === 'EXPIRED' ||
-        (currentSub.endDate && new Date(currentSub.endDate) < now);
+        !stillAutoPayActive &&
+        (!latestSub ||
+          latestSub.status === 'EXPIRED' ||
+          tenant?.status === 'EXPIRED' ||
+          (latestSub.endDate && new Date(latestSub.endDate) < now));
 
       if (isExpired) {
         return res.status(403).json({
@@ -112,6 +127,21 @@ exports.clientAdminLogin = async (req, res) => {
         path: 'currentSubscription',
         populate: { path: 'plan' },
       });
+      if (tenant?.isAutoPayEnabled && tenant?.autoPayStatus === 'ACTIVE') {
+        const curEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
+        if (tenant.razorpaySubscriptionId && (!curEnd || curEnd <= new Date())) {
+          const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
+          await reconcileTenantAutoPayFromRazorpay(tenant);
+          tenant = await Tenant.findOne({ owner: user._id }).populate({
+            path: 'currentSubscription',
+            populate: { path: 'plan' },
+          });
+        }
+        if (tenant?.isAutoPayEnabled && tenant?.autoPayStatus === 'ACTIVE' && tenant.status === 'EXPIRED') {
+          tenant.status = 'ACTIVE';
+          await tenant.save();
+        }
+      }
     }
 
     const token = jwt.sign(

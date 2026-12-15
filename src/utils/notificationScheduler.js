@@ -46,14 +46,56 @@ async function runSubscriptionAndAutoPayCheck() {
       const msLeft = endMs - now.getTime();
       const planName = sub.plan?.name || 'Subscription Plan';
       const toEmail = tenant.email;
+      const isAutoPayActive = Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
 
-      // 1. Expired subscription handling (first sync live Razorpay AutoPay renewal if mandate is active!)
+      // Pre-expiry live sync: within 24h before expiry, check if Razorpay already processed early renewal
+      if (msLeft > 0 && msLeft <= DAY_MS && isAutoPayActive && tenant.razorpaySubscriptionId) {
+        const preSync = await reconcileTenantAutoPayFromRazorpay(tenant);
+        if (preSync.renewedAny) {
+          continue;
+        }
+      }
+
+      // 1. Expired subscription handling (with AutoPay protection!)
       if (msLeft <= 0) {
-        if (tenant.isAutoPayEnabled && tenant.autoPayStatus === 'ACTIVE' && tenant.razorpaySubscriptionId) {
+        if (isAutoPayActive && tenant.razorpaySubscriptionId) {
           const syncRes = await reconcileTenantAutoPayFromRazorpay(tenant);
           if (syncRes.renewedAny) {
             continue;
           }
+          // Re-fetch lightweight AutoPay flags in case Razorpay explicitly halted/cancelled the mandate
+          const freshFlags = await Tenant.findById(tenant._id)
+            .select('isAutoPayEnabled autoPayStatus status')
+            .lean();
+          const stillAutoPayActive =
+            Boolean(freshFlags?.isAutoPayEnabled) && freshFlags?.autoPayStatus === 'ACTIVE';
+
+          if (stillAutoPayActive) {
+            // AutoPay is active & not failed/cancelled: NEVER expire or pause billing; heal if needed
+            if (sub.status === 'EXPIRED' || freshFlags.status === 'EXPIRED') {
+              await Promise.all([
+                Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
+                Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE' } }),
+                cache.del(`sub_overview_${tenant._id}`),
+                cache.del(`stats_${tenant._id}`),
+                invalidateTenantAuthCache(tenant._id, tenant.owner),
+              ]);
+            }
+            continue;
+          }
+        }
+
+        if (isAutoPayActive && !tenant.razorpaySubscriptionId) {
+          if (sub.status === 'EXPIRED' || tenant.status === 'EXPIRED') {
+            await Promise.all([
+              Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
+              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE' } }),
+              cache.del(`sub_overview_${tenant._id}`),
+              cache.del(`stats_${tenant._id}`),
+              invalidateTenantAuthCache(tenant._id, tenant.owner),
+            ]);
+          }
+          continue;
         }
 
         if (sub.status === 'ACTIVE' || sub.status === 'TRIAL' || tenant.status === 'ACTIVE' || tenant.status === 'TRIAL') {
@@ -89,7 +131,6 @@ async function runSubscriptionAndAutoPayCheck() {
 
       // 2. Within 2 days before expiry/debit
       if (msLeft <= TWO_DAYS_MS && toEmail) {
-        const isAutoPayActive = Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
 
         if (isAutoPayActive && !sub.autoPayReminderSentAt) {
           const locked = await Subscription.findOneAndUpdate(

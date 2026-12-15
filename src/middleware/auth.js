@@ -140,38 +140,56 @@ const attachTenant = async (req, res, next) => {
     // Check Subscription status and calculate expiry
     const now = new Date();
     let currentSub = tenant.currentSubscription;
+    let isAutoPayActive =
+      Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
     let isExpired =
       !currentSub ||
       currentSub.status === 'EXPIRED' ||
       tenant.status === 'EXPIRED' ||
       (currentSub.endDate && new Date(currentSub.endDate) < now);
 
-    // If AutoPay is active and store passed expiry, reconcile live Razorpay renewal immediately
-    if (
-      isExpired &&
-      tenant.isAutoPayEnabled &&
-      tenant.autoPayStatus === 'ACTIVE' &&
-      tenant.razorpaySubscriptionId
-    ) {
+    // Pre-expiry sync (<24h left) OR expired sync when AutoPay is active
+    const msToEnd = currentSub?.endDate ? new Date(currentSub.endDate).getTime() - now.getTime() : null;
+    const shouldReconcileAutoPay =
+      isAutoPayActive &&
+      tenant.razorpaySubscriptionId &&
+      (isExpired || (msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000));
+
+    if (shouldReconcileAutoPay) {
       const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
-      const syncRes = await reconcileTenantAutoPayFromRazorpay(tenant);
-      if (syncRes?.renewedAny) {
-        const refreshed = await Tenant.findById(tenant._id)
-          .populate({
-            path: 'currentSubscription',
-            populate: { path: 'plan' },
-          })
-          .lean();
-        if (refreshed) {
-          tenant = refreshed;
-          currentSub = tenant.currentSubscription;
-          isExpired =
-            !currentSub ||
-            currentSub.status === 'EXPIRED' ||
-            tenant.status === 'EXPIRED' ||
-            (currentSub.endDate && new Date(currentSub.endDate) < now);
-        }
+      await reconcileTenantAutoPayFromRazorpay(tenant);
+      const refreshed = await Tenant.findById(tenant._id)
+        .populate({
+          path: 'currentSubscription',
+          populate: { path: 'plan' },
+        })
+        .lean();
+      if (refreshed) {
+        tenant = refreshed;
+        currentSub = tenant.currentSubscription;
+        isAutoPayActive = Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
       }
+    }
+
+    // Never expire or pause billing while an active AutoPay mandate is awaiting/processing renewal
+    if (isAutoPayActive && currentSub) {
+      isExpired = false;
+      if (tenant.status === 'EXPIRED' || currentSub.status === 'EXPIRED') {
+        const Subscription = require('../models/Subscription');
+        await Promise.all([
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE' } }),
+          Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'ACTIVE' } }),
+          invalidateTenantAuthCache(tenant._id, tenant.owner),
+        ]);
+        tenant.status = 'ACTIVE';
+        currentSub.status = 'ACTIVE';
+      }
+    } else {
+      isExpired =
+        !currentSub ||
+        currentSub.status === 'EXPIRED' ||
+        tenant.status === 'EXPIRED' ||
+        (currentSub.endDate && new Date(currentSub.endDate) < now);
     }
 
     req.isSubscriptionExpired = isExpired;

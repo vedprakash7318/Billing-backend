@@ -192,7 +192,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant) {
       if (res.renewed) renewedAny = true;
     }
 
-    if (!renewedAny && rzpSub && ['cancelled', 'halted', 'completed'].includes(rzpSub.status)) {
+    if (!renewedAny && rzpSub && ['cancelled', 'halted'].includes(rzpSub.status)) {
       const nextStatus = rzpSub.status === 'halted' ? 'PAYMENT_FAILED' : 'CANCELLED';
       await Tenant.updateOne(
         { _id: tenant._id },
@@ -204,6 +204,8 @@ async function reconcileTenantAutoPayFromRazorpay(tenant) {
           },
         }
       );
+      await cache.del(`sub_overview_${tenant._id}`);
+      await cache.del(`stats_${tenant._id}`);
       await invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner);
     }
 
