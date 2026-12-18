@@ -1,8 +1,29 @@
+const path = require('path');
+const fs = require('fs');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Tenant = require('../models/Tenant');
+const cache = require('../utils/cache');
 const { invalidateUserAuthCache, invalidateTenantAuthCache } = require('../middleware/auth');
+
+const LOGOS_DIR = path.resolve(__dirname, '../../uploads/logos');
+
+function removeLocalLogoFile(logoUrl) {
+  if (!logoUrl || typeof logoUrl !== 'string') return;
+  if (!logoUrl.startsWith('/uploads/logos/')) return;
+  const fileName = path.basename(logoUrl);
+  if (!fileName || fileName.includes('..')) return;
+  const resolved = path.resolve(LOGOS_DIR, fileName);
+  if (!resolved.startsWith(LOGOS_DIR)) return;
+  try {
+    if (fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  } catch (err) {
+    console.warn('Logo cleanup warning:', err.message);
+  }
+}
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
 
@@ -276,6 +297,7 @@ exports.updateProfile = async (req, res) => {
     const updatedUser = await User.findById(user._id).select('-passwordHash');
     await invalidateUserAuthCache(user._id);
     if (tenant?._id) {
+      await cache.del(`stats_${tenant._id}`);
       await invalidateTenantAuthCache(tenant._id, user._id);
     }
 
@@ -289,5 +311,77 @@ exports.updateProfile = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+// Upload Store Logo Image into local uploads/logos
+exports.uploadStoreLogo = async (req, res) => {
+  try {
+    if (!req.file) {
+      return res.status(400).json({ success: false, error: 'Please select a store logo image file.' });
+    }
+
+    const tenant = await Tenant.findById(req.tenant._id);
+    if (!tenant) {
+      if (req.file?.path && fs.existsSync(req.file.path)) {
+        try { fs.unlinkSync(req.file.path); } catch {}
+      }
+      return res.status(404).json({ success: false, error: 'Store not found' });
+    }
+
+    const previousLogo = tenant.logo;
+    const nextLogo = `/uploads/logos/${req.file.filename}`;
+    tenant.logo = nextLogo;
+    await tenant.save();
+
+    if (previousLogo && previousLogo !== nextLogo) {
+      removeLocalLogoFile(previousLogo);
+    }
+
+    await cache.del(`stats_${tenant._id}`);
+    await invalidateTenantAuthCache(tenant._id, req.user._id);
+
+    return res.json({
+      success: true,
+      message: 'Store logo uploaded successfully!',
+      logo: nextLogo,
+      data: {
+        logo: nextLogo,
+        tenant,
+      },
+    });
+  } catch (error) {
+    if (req.file?.path && fs.existsSync(req.file.path)) {
+      try { fs.unlinkSync(req.file.path); } catch {}
+    }
+    return res.status(500).json({ success: false, error: error.message || 'Failed to upload store logo' });
+  }
+};
+
+// Delete Store Logo Image from local uploads/logos
+exports.deleteStoreLogo = async (req, res) => {
+  try {
+    const tenant = await Tenant.findById(req.tenant._id);
+    if (!tenant) {
+      return res.status(404).json({ success: false, error: 'Store not found' });
+    }
+
+    removeLocalLogoFile(tenant.logo);
+    tenant.logo = '';
+    await tenant.save();
+
+    await cache.del(`stats_${tenant._id}`);
+    await invalidateTenantAuthCache(tenant._id, req.user._id);
+
+    return res.json({
+      success: true,
+      message: 'Store logo removed successfully.',
+      data: {
+        logo: '',
+        tenant,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message || 'Failed to remove store logo' });
   }
 };

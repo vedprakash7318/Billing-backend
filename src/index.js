@@ -57,7 +57,9 @@ app.use(morgan('dev'));
 // Ensure local uploads directory exists & serve uploaded assets with CORS
 const uploadsRootDir = path.join(__dirname, '../uploads');
 const signaturesDir = path.join(uploadsRootDir, 'signatures');
+const logosDir = path.join(uploadsRootDir, 'logos');
 fs.mkdirSync(signaturesDir, { recursive: true });
+fs.mkdirSync(logosDir, { recursive: true });
 app.use(
   '/uploads',
   (req, res, next) => {
