@@ -392,6 +392,8 @@ exports.getClientStats = async (req, res) => {
 
     // Subscription status
     const sub = req.tenant.currentSubscription;
+    const isAutoPayActive =
+      Boolean(req.tenant.isAutoPayEnabled) && req.tenant.autoPayStatus === 'ACTIVE';
     let daysRemaining = null;
     let stackedDisplay = null;
     let isExpiringSoon = false;
@@ -409,12 +411,12 @@ exports.getClientStats = async (req, res) => {
           stackedDisplay = `${daysRemaining} day left`;
         }
       } else {
-        stackedDisplay = 'Expired';
+        stackedDisplay = isAutoPayActive ? 'AutoPay Active' : 'Expired';
       }
 
-      // Show alert badge ONLY when 10 days or fewer remain
-      isExpiringSoon = daysRemaining > 0 && daysRemaining <= 10;
-      isExpired = daysRemaining <= 0;
+      // Show expiry warning ONLY when AutoPay is NOT active and <= 10 days remain
+      isExpiringSoon = !isAutoPayActive && daysRemaining > 0 && daysRemaining <= 10;
+      isExpired = !isAutoPayActive && daysRemaining <= 0;
     }
 
     const statsPayload = {
@@ -529,9 +531,11 @@ exports.getClientStats = async (req, res) => {
             endDate: sub.endDate,
             daysRemaining,
             stackedDisplay,
-            status: sub.status,
+            status: isExpired ? 'EXPIRED' : sub.status,
             isExpiringSoon,
             isExpired,
+            isAutoPayEnabled: Boolean(req.tenant.isAutoPayEnabled),
+            isAutoPayProtected: isAutoPayActive,
           }
         : null,
       metrics: {
