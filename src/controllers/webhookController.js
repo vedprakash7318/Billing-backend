@@ -211,13 +211,14 @@ exports.handleRazorpayWebhook = async (req, res) => {
       resultSummary = `activated:${subId || tenant._id}`;
     }
 
-    // 3C. subscription.pending -> Renewal payment failed & Razorpay retry in progress -> Grace + Retry alert
+    // 3C. subscription.pending -> Renewal payment failed & Razorpay retry in progress -> Notify retry (keep ACTIVE until halted)
     else if (event === 'subscription.pending' && tenant) {
       const graceEnd = computeGraceEndDate(new Date());
       tenant.autoPayStatus = 'PAYMENT_FAILED';
       tenant.graceEndDate = tenant.graceEndDate || graceEnd;
       if (subEntity?.short_url) tenant.autoPayPaymentUrl = subEntity.short_url;
-      tenant.autoPayFailureReason = payment?.error_description || 'Renewal debit failed; payment retry in progress (Grace Period active)';
+      tenant.autoPayFailureReason = payment?.error_description || 'Renewal debit failed; Razorpay retry in progress.';
+      if (tenant.status === 'GRACE') tenant.status = 'ACTIVE';
       await tenant.save();
 
       if (tenant.currentSubscription?._id) {
@@ -225,7 +226,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
           { _id: tenant.currentSubscription._id },
           {
             $set: {
-              status: 'GRACE',
+              status: 'ACTIVE',
               graceEndDate: tenant.graceEndDate,
               autopayStatus: 'PAYMENT_FAILED',
             },

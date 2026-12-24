@@ -206,9 +206,8 @@ exports.getSubscriptionOverview = async (req, res) => {
       : null;
     const isStaleExpiryCache =
       cachedOverview &&
-      cachedEndMs &&
-      cachedEndMs <= Date.now() &&
-      cachedOverview.currentSubscription?.status !== 'EXPIRED';
+      ((cachedEndMs && cachedEndMs <= Date.now() && cachedOverview.currentSubscription?.status !== 'EXPIRED') ||
+        (cachedOverview?.autoPay?.status === 'PAYMENT_FAILED' && !cachedOverview?.autoPay?.paymentUrl));
     if (cachedOverview && !isStaleExpiryCache && cachedOverview?.currentSubscription?.durationType !== 'MINUTES') {
       return res.json({ success: true, data: cachedOverview, fromCache: true });
     }
@@ -262,17 +261,33 @@ exports.getSubscriptionOverview = async (req, res) => {
         sub = tenant?.currentSubscription;
       }
     }
+    const isPaidNonTrial =
+      Boolean(sub) &&
+      sub.status !== 'TRIAL' &&
+      Number(sub.plan?.price ?? tenant?.autoPayAmount ?? 0) > 0;
     const isAutoPayProtected =
-      Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+      Boolean(tenant?.isAutoPayEnabled) &&
+      tenant?.autoPayStatus === 'ACTIVE' &&
+      Boolean(tenant?.razorpaySubscriptionId) &&
+      isPaidNonTrial &&
+      sub?.status !== 'HALTED';
+    const isAutoPayPendingRetry =
+      Boolean(tenant?.isAutoPayEnabled) &&
+      tenant?.autoPayStatus === 'PAYMENT_FAILED' &&
+      Boolean(tenant?.razorpaySubscriptionId) &&
+      isPaidNonTrial &&
+      sub?.status !== 'HALTED' &&
+      sub?.status !== 'EXPIRED' &&
+      (!tenant?.graceEndDate || new Date() <= new Date(tenant.graceEndDate));
 
-    if (isAutoPayProtected && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED' || sub.status === 'GRACE')) {
+    if ((isAutoPayProtected || isAutoPayPendingRetry) && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED' || sub.status === 'GRACE' || tenant.status === 'GRACE')) {
       await Promise.all([
-        Tenant.updateOne({ _id: tenantId }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+        Tenant.updateOne({ _id: tenantId }, { $set: { status: 'ACTIVE', ...(isAutoPayProtected ? { graceEndDate: null } : {}) } }),
         Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
         invalidateTenantAuthCache(tenantId, tenant.owner),
       ]);
       tenant.status = 'ACTIVE';
-      tenant.graceEndDate = null;
+      if (isAutoPayProtected) tenant.graceEndDate = null;
       sub.status = 'ACTIVE';
     }
 
@@ -298,14 +313,14 @@ exports.getSubscriptionOverview = async (req, res) => {
       }
       const graceEndMs = graceEndDate ? new Date(graceEndDate).getTime() : end.getTime();
 
-      if ((msLeft <= 0 || sub.status === 'EXPIRED' || sub.status === 'GRACE') && isAutoPayProtected) {
+      if ((msLeft <= 0 || sub.status === 'EXPIRED' || sub.status === 'GRACE') && (isAutoPayProtected || isAutoPayPendingRetry)) {
         isExpired = false;
         isGracePeriod = false;
         isReadOnly = false;
         accessState = 'ACTIVE';
         canActivate = true;
         daysRemaining = Math.max(0, daysRemaining);
-        stackedDisplay = 'AutoPay Active';
+        stackedDisplay = isAutoPayPendingRetry ? 'AutoPay Retry' : 'AutoPay Active';
       } else if (sub.status === 'HALTED' || (msLeft <= 0 && now.getTime() <= graceEndMs)) {
         isExpired = false;
         isGracePeriod = true;

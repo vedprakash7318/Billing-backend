@@ -210,19 +210,27 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
 
         // Re-check latest AutoPay status in case Razorpay halted/cancelled during sync
         const freshFlags = await Tenant.findById(tenant._id)
-          .select('isAutoPayEnabled autoPayStatus status')
+          .select('isAutoPayEnabled autoPayStatus status graceEndDate')
           .lean();
+        const freshSub = await Subscription.findById(sub._id).select('status').lean();
+        const inPendingRetryWindow =
+          Boolean(freshFlags?.isAutoPayEnabled) &&
+          freshFlags?.autoPayStatus === 'PAYMENT_FAILED' &&
+          Boolean(tenant.razorpaySubscriptionId) &&
+          freshSub?.status !== 'HALTED' &&
+          now <= graceEndDate;
         const stillAutoPayActive =
           Boolean(freshFlags?.isAutoPayEnabled) &&
           freshFlags?.autoPayStatus === 'ACTIVE' &&
-          Boolean(tenant.razorpaySubscriptionId);
+          Boolean(tenant.razorpaySubscriptionId) &&
+          freshSub?.status !== 'HALTED';
 
-        if (stillAutoPayActive) {
-          // Repair accidentally marked expired states while AutoPay is active
-          if (sub.status === 'EXPIRED' || freshFlags.status === 'EXPIRED') {
+        if (stillAutoPayActive || inPendingRetryWindow) {
+          // Repair accidentally marked expired/grace states while AutoPay is active or within Razorpay pending-retry window
+          if (sub.status === 'EXPIRED' || sub.status === 'GRACE' || freshFlags.status === 'EXPIRED' || freshFlags.status === 'GRACE') {
             await Promise.all([
               Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
-              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', ...(stillAutoPayActive ? { graceEndDate: null } : {}) } }),
               cache.del(`sub_overview_${tenant._id}`),
               cache.del(`stats_${tenant._id}`),
               invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner),
@@ -231,6 +239,7 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
 
           // ~24 hours pre-debit reminder (separate from bank/Razorpay PDN)
           if (
+            stillAutoPayActive &&
             msLeft > 0 &&
             (msLeft <= AUTOPAY_PRE_DEBIT_WINDOW_MS || daysLeftIST === 1) &&
             toEmail

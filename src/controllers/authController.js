@@ -135,9 +135,10 @@ exports.clientAdminLogin = async (req, res) => {
         Number(latestSub?.plan?.price ?? tenant?.autoPayAmount ?? 0) > 0;
       const stillAutoPayActive =
         Boolean(tenant?.isAutoPayEnabled) &&
-        tenant?.autoPayStatus === 'ACTIVE' &&
+        ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant?.autoPayStatus) &&
         Boolean(tenant?.razorpaySubscriptionId) &&
-        stillPaidSub;
+        stillPaidSub &&
+        latestSub?.status !== 'HALTED';
       const graceEnd =
         tenant?.graceEndDate ||
         latestSub?.graceEndDate ||

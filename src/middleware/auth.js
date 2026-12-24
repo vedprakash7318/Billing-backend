@@ -200,16 +200,25 @@ const attachTenant = async (req, res, next) => {
       currentSub?.graceEndDate ||
       (currentSub?.endDate ? computeGraceEndDate(currentSub.endDate, currentSub?.plan?.durationType) : null);
 
-    // Never expire or pause billing while an active AutoPay mandate is awaiting/processing renewal (unless HALTED)
-    if (isAutoPayActive && currentSub && currentSub.status !== 'HALTED') {
+    const isAutoPayPendingRetry =
+      Boolean(tenant.isAutoPayEnabled) &&
+      tenant.autoPayStatus === 'PAYMENT_FAILED' &&
+      Boolean(tenant.razorpaySubscriptionId) &&
+      isPaidNonTrialSub &&
+      currentSub?.status !== 'HALTED' &&
+      currentSub?.status !== 'EXPIRED' &&
+      (!graceEndDate || now <= new Date(graceEndDate));
+
+    // Keep billing ACTIVE while AutoPay mandate is ACTIVE or in Razorpay pending-retry window (Read-Only ONLY after HALTED or non-AutoPay Grace)
+    if ((isAutoPayActive || isAutoPayPendingRetry) && currentSub && currentSub.status !== 'HALTED') {
       accessState = 'ACTIVE';
       isGracePeriod = false;
       isReadOnly = false;
       isExpired = false;
-      if (tenant.status === 'EXPIRED' || currentSub.status === 'EXPIRED') {
+      if (tenant.status === 'EXPIRED' || tenant.status === 'GRACE' || currentSub.status === 'EXPIRED' || currentSub.status === 'GRACE') {
         const Subscription = require('../models/Subscription');
         await Promise.all([
-          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', ...(isAutoPayActive ? { graceEndDate: null } : {}) } }),
           Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'ACTIVE' } }),
           invalidateTenantAuthCache(tenant._id, tenant.owner),
         ]);

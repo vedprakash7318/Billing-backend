@@ -612,9 +612,11 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
             autoPayStatus: nextStatus,
             autoPayFailureReason: failureDetail,
             autoPayPaymentUrl: rzpSub.short_url || '',
-            ...(isPastEnd && (rzpSub.status === 'pending' || rzpSub.status === 'halted')
+            ...(rzpSub.status === 'halted'
               ? { status: 'GRACE', graceEndDate: graceEnd }
-              : {}),
+              : rzpSub.status === 'pending' && tenant.status === 'GRACE'
+                ? { status: 'ACTIVE', graceEndDate }
+                : {}),
           },
         }
       );
@@ -623,12 +625,12 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         const subDocStatus =
           rzpSub.status === 'halted'
             ? 'HALTED'
-            : rzpSub.status === 'pending' && isPastEnd
-              ? 'GRACE'
-              : rzpSub.status === 'paused'
-                ? 'PAUSED'
-                : rzpSub.status === 'cancelled'
-                  ? 'CANCELLED_AT_CYCLE_END'
+            : rzpSub.status === 'paused'
+              ? 'PAUSED'
+              : rzpSub.status === 'cancelled'
+                ? 'CANCELLED_AT_CYCLE_END'
+                : rzpSub.status === 'pending'
+                  ? 'ACTIVE'
                   : tenant.currentSubscription.status || 'ACTIVE';
         await Subscription.updateOne(
           { _id: tenant.currentSubscription._id || tenant.currentSubscription },
@@ -638,7 +640,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
               isAutoPayEnabled: rzpSub.status === 'pending',
               autopayStatus: nextStatus,
               status: subDocStatus,
-              ...(isPastEnd && (rzpSub.status === 'pending' || rzpSub.status === 'halted')
+              ...(rzpSub.status === 'halted' || rzpSub.status === 'pending'
                 ? { graceEndDate: graceEnd }
                 : {}),
             },
