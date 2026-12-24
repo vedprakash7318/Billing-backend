@@ -144,8 +144,13 @@ function evaluateAutoPayEligibility(tenant) {
   }
 
   const end = new Date(sub.endDate);
+  const graceEnd = tenant?.graceEndDate || sub.graceEndDate || computeGraceEndDate(end, plan?.durationType);
   const isAutoPayActive = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
-  if (!isAutoPayActive && (sub.status === 'EXPIRED' || tenant?.status === 'EXPIRED' || end <= now)) {
+  const hasPendingAutoPay =
+    tenant?.autoPayStatus === 'PAYMENT_FAILED' &&
+    Boolean(tenant?.razorpaySubscriptionId) &&
+    now <= new Date(graceEnd);
+  if (!isAutoPayActive && !hasPendingAutoPay && (sub.status === 'EXPIRED' || tenant?.status === 'EXPIRED' || end <= now)) {
     return {
       canSetup: false,
       code: 'SUBSCRIPTION_EXPIRED',

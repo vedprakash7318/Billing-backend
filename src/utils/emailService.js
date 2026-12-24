@@ -185,7 +185,7 @@ async function sendStoreActivationEmail({
     { label: 'Payment Mode', value: paymentModeLabel },
     { label: 'Start Date', value: startStr },
     { label: 'Next Billing / Valid Until', value: validTill },
-    ...(invoiceNumber ? [{ label: 'GST Invoice #', value: invoiceNumber }] : []),
+    ...(invoiceNumber ? [{ label: 'Receipt #', value: invoiceNumber }] : []),
     ...(paymentRef ? [{ label: 'Transaction Ref', value: paymentRef }] : []),
   ];
 
@@ -193,7 +193,7 @@ async function sendStoreActivationEmail({
     <p style="margin:0 0 12px;font-size:15px;">Hello <strong>${safeOwner}</strong>,</p>
     <p style="margin:0 0 12px;font-size:14px;line-height:1.6;">
       Congratulations! Aapka <strong>${safeBusiness}</strong> store <strong>${BRAND_APP_NAME}</strong> par active ho gaya hai (${safePlan}).
-      ${Number(amountPaid) > 0 ? `<strong>${formatINR(amountPaid)}</strong> ka payment confirm ho chuka hai${invoiceNumber ? ` aur aapka GST Invoice (<strong>${escapeHtml(invoiceNumber)}</strong>) PDF attach kar diya gaya hai` : ''}.` : 'Aapka plan/trial activate ho chuka hai.'}
+      ${Number(amountPaid) > 0 ? `<strong>${formatINR(amountPaid)}</strong> ka payment confirm ho chuka hai${invoiceNumber ? ` aur aapka Payment Receipt (<strong>${escapeHtml(invoiceNumber)}</strong>) PDF attach kar diya gaya hai` : ''}.` : 'Aapka plan/trial activate ho chuka hai.'}
     </p>
     ${buildInfoBox(credsRows)}
     ${apkHtml}
@@ -275,7 +275,7 @@ async function sendSubscriptionEventEmail({
     ...(startStr ? [{ label: 'Start Date', value: startStr }] : []),
     ...(validTill ? [{ label: 'Next Billing / Valid Until', value: validTill }] : []),
     ...(paymentMethod ? [{ label: 'Payment Mode', value: paymentMethod }] : []),
-    ...(invoiceNumber ? [{ label: 'GST Invoice #', value: invoiceNumber }] : []),
+    ...(invoiceNumber ? [{ label: 'Receipt #', value: invoiceNumber }] : []),
     ...(paymentRef ? [{ label: 'Transaction Ref', value: paymentRef }] : []),
   ];
 

@@ -3,7 +3,7 @@ const PaymentRecord = require('../models/PaymentRecord');
 const { formatISTDate, formatISTDateTime, getISTParts } = require('./istTime');
 
 const SUPPLIER_NAME = process.env.SAAS_SUPPLIER_NAME || 'DigiCoders Technologies Private Limited';
-const SUPPLIER_GSTIN = process.env.SAAS_SUPPLIER_GSTIN || '09AAACD0000A1Z5';
+const SUPPLIER_GSTIN = (process.env.SAAS_SUPPLIER_GSTIN || '').trim();
 const SUPPLIER_STATE = (process.env.SAAS_SUPPLIER_STATE || 'Uttar Pradesh').trim().toLowerCase();
 const SUPPLIER_ADDRESS = process.env.SAAS_SUPPLIER_ADDRESS || 'Lucknow, Uttar Pradesh, India';
 
@@ -30,14 +30,15 @@ async function generateUniqueSaasInvoiceNumber(dateInput = new Date()) {
  * Dynamically extracts 18% GST breakup (CGST 9% + SGST 9% for intra-state, IGST 18% for inter-state)
  * from the collected inclusive plan amount without changing existing plan prices.
  */
-function computeGstBreakdown(totalAmount, customerState = '') {
+function computeGstBreakdown(totalAmount, customerState = '', customerGstin = '') {
   const gross = Math.max(0, Number(totalAmount) || 0);
-  const gstRate = 18;
-  if (gross <= 0) {
+  const hasGst = Boolean(SUPPLIER_GSTIN || (customerGstin && String(customerGstin).trim()));
+  if (!hasGst || gross <= 0) {
     return {
-      totalAmount: 0,
-      subtotalAmount: 0,
-      gstRate,
+      hasGst: false,
+      totalAmount: gross,
+      subtotalAmount: gross,
+      gstRate: 0,
       gstAmount: 0,
       cgstAmount: 0,
       sgstAmount: 0,
@@ -46,6 +47,7 @@ function computeGstBreakdown(totalAmount, customerState = '') {
     };
   }
 
+  const gstRate = 18;
   const subtotalAmount = Math.round((gross / (1 + gstRate / 100)) * 100) / 100;
   const gstAmount = Math.round((gross - subtotalAmount) * 100) / 100;
   const cleanCustState = (customerState || '').trim().toLowerCase();
@@ -53,6 +55,7 @@ function computeGstBreakdown(totalAmount, customerState = '') {
 
   if (isInterState) {
     return {
+      hasGst: true,
       totalAmount: gross,
       subtotalAmount,
       gstRate,
@@ -67,6 +70,7 @@ function computeGstBreakdown(totalAmount, customerState = '') {
   const cgstAmount = Math.round((gstAmount / 2) * 100) / 100;
   const sgstAmount = Math.round((gstAmount - cgstAmount) * 100) / 100;
   return {
+    hasGst: true,
     totalAmount: gross,
     subtotalAmount,
     gstRate,
@@ -124,12 +128,14 @@ function buildSaasGstInvoicePdfBuffer(details) {
     lines.push(`0.75 w 0.8 0.83 0.88 RG ${x1} ${y1} m ${x2} ${y2} l S`);
   };
 
+  const hasGst = Boolean(SUPPLIER_GSTIN || (customerGstin && String(customerGstin).trim()));
+
   // Header Banner
   lines.push('0.05 0.18 0.45 rg 40 735 515 70 re f');
   lines.push('1 1 1 rg');
-  addText(55, 780, 18, 'TAX INVOICE (GST)', true);
-  addText(55, 760, 10, `${SUPPLIER_NAME} - Billing App SaaS`, false);
-  addText(370, 780, 11, `Invoice #: ${invoiceNumber}`, true);
+  addText(55, 780, 18, hasGst ? 'TAX INVOICE (GST)' : 'PAYMENT RECEIPT', true);
+  addText(55, 760, 10, `${SUPPLIER_NAME} - Billing App`, false);
+  addText(370, 780, 11, `Receipt #: ${invoiceNumber}`, true);
   addText(370, 760, 9, `Date: ${formatISTDateTime(invoiceDate || new Date())}`, false);
 
   // Reset text fill to dark slate
@@ -138,12 +144,16 @@ function buildSaasGstInvoicePdfBuffer(details) {
   // Supplier & Customer Blocks
   addText(45, 710, 10, 'SUPPLIER DETAILS', true);
   addText(45, 695, 9, SUPPLIER_NAME, false);
-  addText(45, 682, 9, `GSTIN: ${SUPPLIER_GSTIN} | ${SUPPLIER_ADDRESS}`, false);
+  addText(45, 682, 9, SUPPLIER_GSTIN ? `GSTIN: ${SUPPLIER_GSTIN} | ${SUPPLIER_ADDRESS}` : SUPPLIER_ADDRESS, false);
 
   addText(320, 710, 10, 'BILLED TO (CUSTOMER)', true);
   addText(320, 695, 9, `${businessName}${ownerName ? ` (${ownerName})` : ''}`, false);
   addText(320, 682, 9, `Email: ${customerEmail || 'N/A'} | Ph: ${customerPhone || 'N/A'}`, false);
-  addText(320, 669, 9, `GSTIN: ${customerGstin || 'Unregistered'}${customerAddress ? ` | ${customerAddress.slice(0, 42)}` : ''}`, false);
+  if (customerGstin) {
+    addText(320, 669, 9, `GSTIN: ${customerGstin}${customerAddress ? ` | ${customerAddress.slice(0, 42)}` : ''}`, false);
+  } else if (customerAddress) {
+    addText(320, 669, 9, `Address: ${customerAddress.slice(0, 52)}`, false);
+  }
 
   addLine(40, 654, 555, 654);
 
@@ -171,46 +181,51 @@ function buildSaasGstInvoicePdfBuffer(details) {
   lines.push('0.94 0.96 0.98 rg 40 544 515 22 re f');
   lines.push('0.06 0.09 0.16 rg');
   addText(48, 552, 9, 'DESCRIPTION / PLAN', true);
-  addText(280, 552, 9, 'HSN/SAC', true);
-  addText(355, 552, 9, 'TAXABLE', true);
-  addText(430, 552, 9, `GST (${gstRate}%)`, true);
+  if (hasGst) {
+    addText(280, 552, 9, 'HSN/SAC', true);
+    addText(355, 552, 9, 'TAXABLE', true);
+    addText(430, 552, 9, `GST (${gstRate}%)`, true);
+  }
   addText(500, 552, 9, 'TOTAL (INR)', true);
 
   // Line item row
   addText(48, 524, 9, `${planName} (${billingCycle})`, false);
-  addText(280, 524, 9, '998314', false);
-  addText(355, 524, 9, `Rs. ${Number(subtotalAmount).toFixed(2)}`, false);
-  addText(430, 524, 9, `Rs. ${Number(gstAmount).toFixed(2)}`, false);
+  if (hasGst) {
+    addText(280, 524, 9, '998314', false);
+    addText(355, 524, 9, `Rs. ${Number(subtotalAmount).toFixed(2)}`, false);
+    addText(430, 524, 9, `Rs. ${Number(gstAmount).toFixed(2)}`, false);
+  }
   addText(500, 524, 9, `Rs. ${Number(totalAmount).toFixed(2)}`, true);
 
   addLine(40, 505, 555, 505);
 
-  // Tax Breakdown
+  // Tax Breakdown (ONLY when GSTIN is configured)
   let y = 485;
-  addText(360, y, 9, 'Taxable Value:', false);
-  addText(490, y, 9, `Rs. ${Number(subtotalAmount).toFixed(2)}`, false);
-  y -= 16;
+  if (hasGst && gstAmount > 0) {
+    addText(360, y, 9, 'Taxable Value:', false);
+    addText(490, y, 9, `Rs. ${Number(subtotalAmount).toFixed(2)}`, false);
+    y -= 16;
 
-  if (igstAmount > 0) {
-    addText(360, y, 9, `IGST (${gstRate}%):`, false);
-    addText(490, y, 9, `Rs. ${Number(igstAmount).toFixed(2)}`, false);
-    y -= 16;
-  } else {
-    addText(360, y, 9, `CGST (${gstRate / 2}%):`, false);
-    addText(490, y, 9, `Rs. ${Number(cgstAmount).toFixed(2)}`, false);
-    y -= 16;
-    addText(360, y, 9, `SGST (${gstRate / 2}%):`, false);
-    addText(490, y, 9, `Rs. ${Number(sgstAmount).toFixed(2)}`, false);
-    y -= 16;
+    if (igstAmount > 0) {
+      addText(360, y, 9, `IGST (${gstRate}%):`, false);
+      addText(490, y, 9, `Rs. ${Number(igstAmount).toFixed(2)}`, false);
+      y -= 16;
+    } else {
+      addText(360, y, 9, `CGST (${gstRate / 2}%):`, false);
+      addText(490, y, 9, `Rs. ${Number(cgstAmount).toFixed(2)}`, false);
+      y -= 16;
+      addText(360, y, 9, `SGST (${gstRate / 2}%):`, false);
+      addText(490, y, 9, `Rs. ${Number(sgstAmount).toFixed(2)}`, false);
+      y -= 16;
+    }
+    addLine(355, y + 6, 555, y + 6);
+    y -= 10;
   }
-
-  addLine(355, y + 6, 555, y + 6);
-  y -= 10;
   addText(360, y, 11, 'Grand Total Paid:', true);
   addText(485, y, 11, `Rs. ${Number(totalAmount).toFixed(2)}`, true);
 
   addLine(40, 120, 555, 120);
-  addText(45, 100, 8, 'This is a computer-generated GST Tax Invoice from Billing App (DigiCoders) and requires no signature.', false);
+  addText(45, 100, 8, `This is a computer-generated ${hasGst ? 'GST Tax Invoice' : 'Payment Receipt'} from Billing App (DigiCoders) and requires no signature.`, false);
   addText(45, 86, 8, 'Manage or cancel your subscription anytime from Billing App -> Subscription Plans.', false);
 
   const streamContent = lines.join('\n');
@@ -247,7 +262,8 @@ async function ensureGstInvoiceForPayment(paymentRecord, { tenant = null, subscr
   if (!paymentRecord) return null;
 
   const totalAmount = Number(paymentRecord.amount || 0);
-  const gst = computeGstBreakdown(totalAmount, tenant?.state || '');
+  const customerGstin = (paymentRecord.customerGstin || tenant?.gstin || '').trim();
+  const gst = computeGstBreakdown(totalAmount, tenant?.state || '', customerGstin);
   let invoiceNumber = paymentRecord.invoiceNumber;
   const invoiceDate = paymentRecord.invoiceDate || paymentRecord.createdAt || new Date();
 
