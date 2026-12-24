@@ -282,12 +282,20 @@ async function activateOneTimeOrderSubscription({
   tenant.dataRetentionUntil = dataRetentionUntil;
 
   if (!keepAutoPay) {
+    const staleSubId = tenant.razorpaySubscriptionId;
+    if (staleSubId && (tenant.autoPayStatus === 'PAYMENT_FAILED' || !hadActiveSamePlanMandate)) {
+      getRazorpayClientAndCreds()
+        .then(({ client }) => cancelRazorpaySubscriptionSafely(client, staleSubId))
+        .catch(() => {});
+    }
     tenant.isAutoPayEnabled = false;
     tenant.razorpaySubscriptionId = null;
+    tenant.autoPayPaymentUrl = '';
     if (tenant.autoPayStatus === 'ACTIVE' || tenant.autoPayStatus === 'PAYMENT_FAILED') {
+      const wasFailed = tenant.autoPayStatus === 'PAYMENT_FAILED';
       tenant.autoPayStatus = 'INACTIVE';
       tenant.autoPayFailureReason =
-        hadActiveSamePlanMandate
+        hadActiveSamePlanMandate || wasFailed
           ? null
           : `Plan changed to ${plan.name} (₹${plan.price}). Please authorize AutoPay for the new plan amount.`;
     }
