@@ -16,6 +16,46 @@ const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
 const { reconcileTenantAllRazorpayPayments, reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
 const { runSubscriptionAndAutoPayCheck } = require('../utils/notificationScheduler');
+const { computeGraceEndDate, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
+
+function attachGraceMetadata(t) {
+  const sub = t?.currentSubscription;
+  const now = new Date();
+  const end = sub?.endDate ? new Date(sub.endDate) : null;
+  const graceEnd = t?.graceEndDate
+    ? new Date(t.graceEndDate)
+    : sub?.graceEndDate
+      ? new Date(sub.graceEndDate)
+      : end
+        ? computeGraceEndDate(end, sub?.plan?.durationType)
+        : null;
+  const graceDaysTotal =
+    end && graceEnd
+      ? Math.max(1, Math.round((graceEnd.getTime() - end.getTime()) / DAY_MS) || GRACE_PERIOD_DAYS)
+      : GRACE_PERIOD_DAYS;
+  let graceDaysRemaining = graceDaysTotal;
+  if (end && graceEnd) {
+    if (now > graceEnd) {
+      graceDaysRemaining = 0;
+    } else if (now > end) {
+      graceDaysRemaining = Math.max(1, Math.ceil((graceEnd.getTime() - now.getTime()) / DAY_MS));
+    }
+  }
+  const isInGraceWindow = Boolean(
+    end &&
+      graceEnd &&
+      now > end &&
+      now <= graceEnd &&
+      t?.status !== 'SUSPENDED' &&
+      !(t?.isAutoPayEnabled && t?.autoPayStatus === 'ACTIVE')
+  );
+  return {
+    graceEndDate: graceEnd,
+    graceDaysTotal,
+    graceDaysRemaining,
+    isInGraceWindow,
+  };
+}
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -94,9 +134,10 @@ exports.getTenants = async (req, res) => {
         .lean(),
     ]);
 
-    // Format for client UI
+    // Format for client UI with explicit Grace Days & Grace End Date metadata
     const formattedTenants = tenants.map((t) => ({
       ...t,
+      ...attachGraceMetadata(t),
       id: t._id,
       subscriptions: t.currentSubscription ? [t.currentSubscription] : [],
     }));
@@ -164,6 +205,7 @@ exports.getTenantById = async (req, res) => {
       success: true,
       data: {
         ...tenant,
+        ...attachGraceMetadata(tenant),
         id: tenant._id,
         subscriptions,
         payments,

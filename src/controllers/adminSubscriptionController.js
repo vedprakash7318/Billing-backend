@@ -26,7 +26,7 @@ const {
   reconcileTenantAllRazorpayPayments,
 } = require('../utils/autoPayRenewalHelper');
 const { ensureGstInvoiceForPayment } = require('../utils/gstInvoicePdf');
-const { computeGraceEndDate, computeRetentionDate, formatISTDate } = require('../utils/istTime');
+const { computeGraceEndDate, computeRetentionDate, formatISTDate, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -303,6 +303,9 @@ exports.getSubscriptionOverview = async (req, res) => {
     let renewalDaysLeft = 0;
     let stackedDisplay = null;
 
+    let graceDaysTotal = GRACE_PERIOD_DAYS;
+    let graceDaysRemaining = GRACE_PERIOD_DAYS;
+
     if (sub && sub.endDate) {
       const now = new Date();
       const end = new Date(sub.endDate);
@@ -312,6 +315,13 @@ exports.getSubscriptionOverview = async (req, res) => {
         graceEndDate = computeGraceEndDate(end, sub.plan.durationType);
       }
       const graceEndMs = graceEndDate ? new Date(graceEndDate).getTime() : end.getTime();
+      graceDaysTotal = Math.max(1, Math.round((graceEndMs - end.getTime()) / DAY_MS) || GRACE_PERIOD_DAYS);
+      graceDaysRemaining =
+        msLeft > 0
+          ? graceDaysTotal
+          : now.getTime() <= graceEndMs
+            ? Math.max(1, Math.ceil((graceEndMs - now.getTime()) / DAY_MS))
+            : 0;
 
       if ((msLeft <= 0 || sub.status === 'EXPIRED' || sub.status === 'GRACE') && (isAutoPayProtected || isAutoPayPendingRetry)) {
         isExpired = false;
@@ -383,6 +393,8 @@ exports.getSubscriptionOverview = async (req, res) => {
             startDate: sub.startDate,
             endDate: sub.endDate,
             graceEndDate,
+            graceDaysTotal,
+            graceDaysRemaining,
             dataRetentionUntil: sub.dataRetentionUntil || tenant?.dataRetentionUntil || computeRetentionDate(sub.endDate),
             daysRemaining,
             stackedDisplay,
@@ -410,6 +422,8 @@ exports.getSubscriptionOverview = async (req, res) => {
       isGracePeriod,
       isReadOnly,
       graceEndDate,
+      graceDaysTotal,
+      graceDaysRemaining,
       canActivate: true,
       daysRemaining,
       stackedDisplay,
