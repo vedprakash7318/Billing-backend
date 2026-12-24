@@ -225,7 +225,7 @@ exports.getSubscriptionOverview = async (req, res) => {
         .sort({ createdAt: -1 })
         .limit(10)
         .lean(),
-      PaymentRecord.find({ tenant: tenantId, status: 'SUCCESS', amount: { $gt: 0 } })
+      PaymentRecord.find({ tenant: tenantId, amount: { $gt: 0 } })
         .sort({ createdAt: -1 })
         .limit(15)
         .lean(),
@@ -487,11 +487,14 @@ exports.getSubscriptionOverview = async (req, res) => {
         id: pr._id,
         subscriptionId: pr.subscription ? String(pr.subscription) : null,
         type: pr.type,
+        status: pr.status || 'SUCCESS',
         planName: pr.planName,
         amount: pr.amount,
         paymentMethod: pr.paymentMethod,
         invoiceNumber: pr.invoiceNumber || '',
         razorpayPaymentId: pr.razorpayPaymentId || '',
+        razorpaySubscriptionId: pr.razorpaySubscriptionId || '',
+        notes: pr.notes || '',
         createdAt: pr.createdAt,
       })),
     };
