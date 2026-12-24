@@ -320,7 +320,12 @@ exports.getSubscriptionOverview = async (req, res) => {
         accessState = 'ACTIVE';
         canActivate = true;
         daysRemaining = Math.max(0, daysRemaining);
-        stackedDisplay = isAutoPayPendingRetry ? 'AutoPay Retry' : 'AutoPay Active';
+        if (isAutoPayPendingRetry && msLeft <= 0 && graceEndMs > now.getTime()) {
+          const retryGraceDays = Math.max(1, Math.ceil((graceEndMs - now.getTime()) / (1000 * 60 * 60 * 24)));
+          stackedDisplay = `AutoPay Retry • ${retryGraceDays}d grace`;
+        } else {
+          stackedDisplay = isAutoPayPendingRetry ? 'AutoPay Retry' : 'AutoPay Active';
+        }
       } else if (sub.status === 'HALTED' || (msLeft <= 0 && now.getTime() <= graceEndMs)) {
         isExpired = false;
         isGracePeriod = true;
