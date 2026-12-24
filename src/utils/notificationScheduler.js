@@ -198,10 +198,10 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
         ]).catch(() => {});
       }
 
-      // ── A. UPI AUTOPAY ACTIVE FLOW ─────────────────────────────────────────────
-      if (isAutoPayActive) {
-        // Pre-expiry live sync within 24h before debit OR if endDate just passed
-        if (msLeft <= DAY_MS && tenant.razorpaySubscriptionId) {
+      // ── A. UPI AUTOPAY ACTIVE OR PENDING RETRY FLOW ─────────────────────────────
+      if (isAutoPayActive || (tenant.autoPayStatus === 'PAYMENT_FAILED' && tenant.razorpaySubscriptionId && isPaidNonTrial)) {
+        // Pre-expiry / failed-retry live sync: check if Razorpay processed payment or retry
+        if ((msLeft <= DAY_MS || tenant.autoPayStatus === 'PAYMENT_FAILED') && tenant.razorpaySubscriptionId) {
           const preSync = await reconcileTenantAutoPayFromRazorpay(tenant);
           if (preSync.renewedAny) {
             continue;

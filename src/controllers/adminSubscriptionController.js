@@ -237,7 +237,8 @@ exports.getSubscriptionOverview = async (req, res) => {
     let sub = tenant?.currentSubscription;
     const subEndMs = sub?.endDate ? new Date(sub.endDate).getTime() : null;
     const isAutoPayInitiallyActive =
-      Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+      Boolean(tenant?.razorpaySubscriptionId) &&
+      (Boolean(tenant?.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant?.autoPayStatus));
     if (
       isAutoPayInitiallyActive &&
       tenant?.razorpaySubscriptionId &&
@@ -377,6 +378,7 @@ exports.getSubscriptionOverview = async (req, res) => {
             renewalDaysLeft,
             isAutoPayEnabled: Boolean(tenant?.isAutoPayEnabled || sub.isAutoPayEnabled),
             autoPayStatus: tenant?.autoPayStatus || (tenant?.isAutoPayEnabled ? 'ACTIVE' : 'INACTIVE'),
+            autoPayPaymentUrl: tenant?.autoPayPaymentUrl || '',
           }
         : null,
       accessState,
