@@ -4,33 +4,151 @@ const cache = require('./cache');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const {
   sendAutoPayPreDebitReminderEmail,
-  sendExpiryNotificationEmail,
+  sendOneTimeRenewalReminderEmail,
 } = require('./emailService');
 const { reconcileTenantAutoPayFromRazorpay } = require('./autoPayRenewalHelper');
+const {
+  DAY_MS,
+  getISTCalendarDaysRemaining,
+  computeGraceEndDate,
+  computeRetentionDate,
+} = require('./istTime');
 
-const TWO_DAYS_MS = 2 * 24 * 60 * 60 * 1000;
-const DAY_MS = 24 * 60 * 60 * 1000;
+const AUTOPAY_PRE_DEBIT_WINDOW_MS = 26 * 60 * 60 * 1000;
 
 let isRunning = false;
 
 /**
- * Checks active subscriptions for:
- *  1. Expired subscriptions (marks status EXPIRED + sends expiry email once per cycle)
- *  2. AutoPay active stores due within 2 days (sends 2-day pre-debit balance reminder once per cycle)
- *  3. Manual-renewal stores due within 2 days (sends expiry warning email once per cycle)
+ * Checks whether a given reminder stage has already been SENT for this Subscription document,
+ * or marks FAILED/SENT atomically so restarts never lose or duplicate reminders.
  */
-async function runSubscriptionAndAutoPayCheck() {
+async function sendReminderStageOnce({
+  subId,
+  stage,
+  email,
+  sendFn,
+  legacyField = null,
+}) {
+  if (!email) return { skipped: true, reason: 'no_email' };
+
+  const alreadySent = await Subscription.findOne({
+    _id: subId,
+    reminderLogs: { $elemMatch: { stage, status: { $in: ['SENT', 'SENDING'] } } },
+  })
+    .select('_id')
+    .lean();
+
+  if (alreadySent) {
+    return { skipped: true, reason: 'already_sent' };
+  }
+
+  // Claim lock atomically (clean any stale FAILED attempt first, then push SENDING)
+  await Subscription.updateOne(
+    { _id: subId },
+    { $pull: { reminderLogs: { stage, status: 'FAILED' } } }
+  );
+
+  const claimRes = await Subscription.updateOne(
+    {
+      _id: subId,
+      reminderLogs: { $not: { $elemMatch: { stage, status: { $in: ['SENT', 'SENDING'] } } } },
+    },
+    {
+      $push: {
+        reminderLogs: {
+          stage,
+          sentAt: new Date(),
+          channel: 'EMAIL',
+          status: 'SENDING',
+          error: '',
+        },
+      },
+    }
+  );
+
+  if (!claimRes || claimRes.modifiedCount === 0) {
+    return { skipped: true, reason: 'locked_concurrently' };
+  }
+
+  try {
+    const result = await sendFn();
+    const succeeded = result && result.sent !== false;
+
+    if (succeeded) {
+      const updateSet = {
+        'reminderLogs.$.status': 'SENT',
+        'reminderLogs.$.sentAt': new Date(),
+        'reminderLogs.$.error': '',
+        lastReminderSentAt: new Date(),
+      };
+      if (legacyField) {
+        updateSet[legacyField] = new Date();
+      }
+      await Subscription.updateOne(
+        { _id: subId, 'reminderLogs.stage': stage, 'reminderLogs.status': 'SENDING' },
+        { $set: updateSet }
+      );
+      return { sent: true, stage };
+    }
+
+    await Subscription.updateOne(
+      { _id: subId, 'reminderLogs.stage': stage, 'reminderLogs.status': 'SENDING' },
+      {
+        $set: {
+          'reminderLogs.$.status': 'FAILED',
+          'reminderLogs.$.sentAt': new Date(),
+          'reminderLogs.$.error': result?.error || result?.reason || 'Email delivery failed',
+        },
+      }
+    );
+    return { sent: false, stage, error: result?.error || 'Email send failed' };
+  } catch (err) {
+    await Subscription.updateOne(
+      { _id: subId, 'reminderLogs.stage': stage, 'reminderLogs.status': 'SENDING' },
+      {
+        $set: {
+          'reminderLogs.$.status': 'FAILED',
+          'reminderLogs.$.sentAt': new Date(),
+          'reminderLogs.$.error': err.message || 'Unhandled email error',
+        },
+      }
+    );
+    return { sent: false, stage, error: err.message };
+  }
+}
+
+/**
+ * Checks active/grace subscriptions in Asia/Kolkata (IST):
+ *  1. AutoPay active users (~24 hours before debit): sends Billing App AUTOPAY_24H email with Manage/Cancel links.
+ *  2. AutoPay near/past endDate: reconciles live with Razorpay first; handles HALTED (Grace Read-Only) vs active renewal.
+ *  3. One-time / cancelled-at-cycle-end users:
+ *     - T_MINUS_7 (7 days before expiry in IST)
+ *     - T_MINUS_3 (3 days before expiry in IST + UPI AutoPay suggestion)
+ *     - T_MINUS_1 (1 day before expiry in IST — urgent warning)
+ *     - EXPIRY_DAY (on IST expiry date)
+ *     - GRACE_ACTIVE (after endDate while <= graceEndDate — marks GRACE Read-Only)
+ *     - GRACE_END (after graceEndDate — marks EXPIRED paywall, preserves data >= 90 days)
+ */
+async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
   if (isRunning) return { skipped: true };
   isRunning = true;
 
-  const summary = { checked: 0, autoPayReminders: 0, expiryWarnings: 0, expiredNotices: 0 };
+  const summary = {
+    checked: 0,
+    autoPayReminders: 0,
+    oneTimeReminders: { T_MINUS_7: 0, T_MINUS_3: 0, T_MINUS_1: 0, EXPIRY_DAY: 0, GRACE_ACTIVE: 0, GRACE_END: 0 },
+    failedEmails: 0,
+    graceTransitions: 0,
+    expiredTransitions: 0,
+  };
 
   try {
-    const now = new Date();
+    const now = nowOverride ? new Date(nowOverride) : new Date();
     const tenants = await Tenant.find({
       status: { $ne: 'SUSPENDED' },
       currentSubscription: { $ne: null },
     })
+      .populate('owner', 'name email')
       .populate({
         path: 'currentSubscription',
         populate: { path: 'plan' },
@@ -42,133 +160,247 @@ async function runSubscriptionAndAutoPayCheck() {
       if (!sub || !sub.endDate) continue;
       summary.checked += 1;
 
-      const endMs = new Date(sub.endDate).getTime();
+      const endDate = new Date(sub.endDate);
+      const endMs = endDate.getTime();
       const msLeft = endMs - now.getTime();
+      const daysLeftIST = getISTCalendarDaysRemaining(endDate, now);
       const planName = sub.plan?.name || 'Subscription Plan';
-      const toEmail = tenant.email;
-      const isAutoPayActive = Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
+      const toEmail = tenant.email || tenant.owner?.email;
+      const ownerName = tenant.owner?.name || tenant.businessName;
+      const isPaidNonTrial =
+        sub.status !== 'TRIAL' &&
+        Number(sub.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
+      const isAutoPayActive =
+        Boolean(tenant.isAutoPayEnabled) &&
+        tenant.autoPayStatus === 'ACTIVE' &&
+        Boolean(tenant.razorpaySubscriptionId) &&
+        isPaidNonTrial &&
+        sub.status !== 'HALTED';
 
-      // Pre-expiry live sync: within 24h before expiry, check if Razorpay already processed early renewal
-      if (msLeft > 0 && msLeft <= DAY_MS && isAutoPayActive && tenant.razorpaySubscriptionId) {
-        const preSync = await reconcileTenantAutoPayFromRazorpay(tenant);
-        if (preSync.renewedAny) {
+      // Auto-heal invalid Free Trial / unlinked AutoPay flags so trials transition normally
+      if (tenant.isAutoPayEnabled && !tenant.razorpaySubscriptionId && !isPaidNonTrial) {
+        await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: true });
+      }
+
+      const graceEndDate =
+        tenant.graceEndDate
+          ? new Date(tenant.graceEndDate)
+          : sub.graceEndDate
+            ? new Date(sub.graceEndDate)
+            : computeGraceEndDate(endDate, sub.plan?.durationType);
+      const dataRetentionUntil = sub.dataRetentionUntil || computeRetentionDate(endDate);
+
+      // Ensure dataRetentionUntil is recorded (>=90 days retention guarantee; never deletes customer data)
+      if (!sub.dataRetentionUntil || !tenant.dataRetentionUntil) {
+        await Promise.all([
+          Subscription.updateOne({ _id: sub._id }, { $set: { dataRetentionUntil, graceEndDate } }),
+          Tenant.updateOne({ _id: tenant._id }, { $set: { dataRetentionUntil } }),
+        ]).catch(() => {});
+      }
+
+      // ── A. UPI AUTOPAY ACTIVE FLOW ─────────────────────────────────────────────
+      if (isAutoPayActive) {
+        // Pre-expiry live sync within 24h before debit OR if endDate just passed
+        if (msLeft <= DAY_MS && tenant.razorpaySubscriptionId) {
+          const preSync = await reconcileTenantAutoPayFromRazorpay(tenant);
+          if (preSync.renewedAny) {
+            continue;
+          }
+        }
+
+        // Re-check latest AutoPay status in case Razorpay halted/cancelled during sync
+        const freshFlags = await Tenant.findById(tenant._id)
+          .select('isAutoPayEnabled autoPayStatus status')
+          .lean();
+        const stillAutoPayActive =
+          Boolean(freshFlags?.isAutoPayEnabled) &&
+          freshFlags?.autoPayStatus === 'ACTIVE' &&
+          Boolean(tenant.razorpaySubscriptionId);
+
+        if (stillAutoPayActive) {
+          // Repair accidentally marked expired states while AutoPay is active
+          if (sub.status === 'EXPIRED' || freshFlags.status === 'EXPIRED') {
+            await Promise.all([
+              Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
+              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+              cache.del(`sub_overview_${tenant._id}`),
+              cache.del(`stats_${tenant._id}`),
+              invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner),
+            ]);
+          }
+
+          // ~24 hours pre-debit reminder (separate from bank/Razorpay PDN)
+          if (
+            msLeft > 0 &&
+            (msLeft <= AUTOPAY_PRE_DEBIT_WINDOW_MS || daysLeftIST === 1) &&
+            toEmail
+          ) {
+            const res = await sendReminderStageOnce({
+              subId: sub._id,
+              stage: 'AUTOPAY_24H',
+              email: toEmail,
+              legacyField: 'autoPayReminderSentAt',
+              sendFn: () =>
+                sendAutoPayPreDebitReminderEmail({
+                  toEmail,
+                  ownerName,
+                  businessName: tenant.businessName,
+                  planName,
+                  amount: sub.plan?.price || tenant.autoPayAmount || sub.amountPaid || 0,
+                  debitDate: sub.endDate,
+                  method: tenant.autoPayMethod,
+                  mandateId: tenant.autoPayMandateId,
+                }),
+            });
+            if (res.sent) summary.autoPayReminders += 1;
+            else if (res.sent === false) summary.failedEmails += 1;
+          }
+
           continue;
         }
       }
 
-      // 1. Expired subscription handling (with AutoPay protection!)
-      if (msLeft <= 0) {
-        if (isAutoPayActive && tenant.razorpaySubscriptionId) {
-          const syncRes = await reconcileTenantAutoPayFromRazorpay(tenant);
-          if (syncRes.renewedAny) {
-            continue;
-          }
-          // Re-fetch lightweight AutoPay flags in case Razorpay explicitly halted/cancelled the mandate
-          const freshFlags = await Tenant.findById(tenant._id)
-            .select('isAutoPayEnabled autoPayStatus status')
-            .lean();
-          const stillAutoPayActive =
-            Boolean(freshFlags?.isAutoPayEnabled) && freshFlags?.autoPayStatus === 'ACTIVE';
-
-          if (stillAutoPayActive) {
-            // AutoPay is active & not failed/cancelled: NEVER expire or pause billing; heal if needed
-            if (sub.status === 'EXPIRED' || freshFlags.status === 'EXPIRED') {
-              await Promise.all([
-                Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
-                Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE' } }),
-                cache.del(`sub_overview_${tenant._id}`),
-                cache.del(`stats_${tenant._id}`),
-                invalidateTenantAuthCache(tenant._id, tenant.owner),
-              ]);
-            }
-            continue;
-          }
+      // ── B. ONE-TIME / CANCELLED-AT-CYCLE-END / HALTED REMINDER & GRACE FLOW ────
+      // 1. Pre-expiry scheduled reminders (T-7, T-3, T-1 in IST)
+      if (msLeft > 0) {
+        let stage = null;
+        let legacyField = null;
+        if (daysLeftIST === 7) {
+          stage = 'T_MINUS_7';
+        } else if (daysLeftIST === 3) {
+          stage = 'T_MINUS_3';
+        } else if (daysLeftIST === 1) {
+          stage = 'T_MINUS_1';
+          legacyField = 'expiryReminderSentAt';
+        } else if (daysLeftIST === 0) {
+          stage = 'EXPIRY_DAY';
         }
 
-        if (isAutoPayActive && !tenant.razorpaySubscriptionId) {
-          if (sub.status === 'EXPIRED' || tenant.status === 'EXPIRED') {
-            await Promise.all([
-              Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
-              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE' } }),
-              cache.del(`sub_overview_${tenant._id}`),
-              cache.del(`stats_${tenant._id}`),
-              invalidateTenantAuthCache(tenant._id, tenant.owner),
-            ]);
-          }
-          continue;
-        }
-
-        if (sub.status === 'ACTIVE' || sub.status === 'TRIAL' || tenant.status === 'ACTIVE' || tenant.status === 'TRIAL') {
-          await Promise.all([
-            Subscription.updateOne({ _id: sub._id }, { $set: { status: 'EXPIRED' } }),
-            Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED' } }),
-            cache.del(`sub_overview_${tenant._id}`),
-            cache.del(`stats_${tenant._id}`),
-            invalidateTenantAuthCache(tenant._id, tenant.owner),
-          ]);
-        }
-
-        if (toEmail && !sub.expiredEmailSentAt) {
-          const locked = await Subscription.findOneAndUpdate(
-            { _id: sub._id, expiredEmailSentAt: null },
-            { $set: { expiredEmailSentAt: new Date() } }
-          );
-          if (locked) {
-            await sendExpiryNotificationEmail({
-              toEmail,
-              ownerName: tenant.businessName,
-              businessName: tenant.businessName,
-              planName,
-              endDate: sub.endDate,
-              isExpired: true,
-              daysLeft: 0,
-            });
-            summary.expiredNotices += 1;
-          }
+        if (stage && toEmail) {
+          const res = await sendReminderStageOnce({
+            subId: sub._id,
+            stage,
+            email: toEmail,
+            legacyField,
+            sendFn: () =>
+              sendOneTimeRenewalReminderEmail({
+                toEmail,
+                ownerName,
+                businessName: tenant.businessName,
+                planName,
+                endDate: sub.endDate,
+                graceEndDate,
+                stage,
+              }),
+          });
+          if (res.sent) summary.oneTimeReminders[stage] += 1;
+          else if (res.sent === false) summary.failedEmails += 1;
         }
         continue;
       }
 
-      // 2. Within 2 days before expiry/debit
-      if (msLeft <= TWO_DAYS_MS && toEmail) {
+      // 2. End date has passed (msLeft <= 0): check GRACE vs POST-GRACE EXPIRED
+      if (now <= graceEndDate) {
+        // Enter or stay in GRACE PERIOD (Read-Only mode)
+        if (
+          sub.status !== 'GRACE' ||
+          tenant.status !== 'GRACE' ||
+          !tenant.graceEndDate
+        ) {
+          await Promise.all([
+            Subscription.updateOne(
+              { _id: sub._id },
+              { $set: { status: sub.status === 'HALTED' ? 'HALTED' : 'GRACE', graceEndDate, dataRetentionUntil } }
+            ),
+            Tenant.updateOne(
+              { _id: tenant._id },
+              { $set: { status: 'GRACE', graceEndDate, dataRetentionUntil } }
+            ),
+            cache.del(`sub_overview_${tenant._id}`),
+            cache.del(`stats_${tenant._id}`),
+            invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner),
+          ]);
+          summary.graceTransitions += 1;
+        }
 
-        if (isAutoPayActive && !sub.autoPayReminderSentAt) {
-          const locked = await Subscription.findOneAndUpdate(
-            { _id: sub._id, autoPayReminderSentAt: null },
-            { $set: { autoPayReminderSentAt: new Date() } }
-          );
-          if (locked) {
-            await sendAutoPayPreDebitReminderEmail({
+        // Send EXPIRY_DAY if it wasn't sent earlier before exact expiry timestamp
+        if (toEmail) {
+          const expRes = await sendReminderStageOnce({
+            subId: sub._id,
+            stage: 'EXPIRY_DAY',
+            email: toEmail,
+            legacyField: 'expiredEmailSentAt',
+            sendFn: () =>
+              sendOneTimeRenewalReminderEmail({
+                toEmail,
+                ownerName,
+                businessName: tenant.businessName,
+                planName,
+                endDate: sub.endDate,
+                graceEndDate,
+                stage: 'EXPIRY_DAY',
+              }),
+          });
+          if (expRes.sent) summary.oneTimeReminders.EXPIRY_DAY += 1;
+          else if (expRes.sent === false) summary.failedEmails += 1;
+
+          const graceRes = await sendReminderStageOnce({
+            subId: sub._id,
+            stage: 'GRACE_ACTIVE',
+            email: toEmail,
+            sendFn: () =>
+              sendOneTimeRenewalReminderEmail({
+                toEmail,
+                ownerName,
+                businessName: tenant.businessName,
+                planName,
+                endDate: sub.endDate,
+                graceEndDate,
+                stage: 'GRACE_ACTIVE',
+              }),
+          });
+          if (graceRes.sent) summary.oneTimeReminders.GRACE_ACTIVE += 1;
+          else if (graceRes.sent === false) summary.failedEmails += 1;
+        }
+        continue;
+      }
+
+      // 3. Post-Grace Period (now > graceEndDate): Transition to EXPIRED (Paywall; NEVER delete customer data)
+      if (sub.status !== 'EXPIRED' || tenant.status !== 'EXPIRED') {
+        await Promise.all([
+          Subscription.updateOne(
+            { _id: sub._id },
+            { $set: { status: 'EXPIRED', graceEndDate, dataRetentionUntil } }
+          ),
+          Tenant.updateOne(
+            { _id: tenant._id },
+            { $set: { status: 'EXPIRED', graceEndDate, dataRetentionUntil } }
+          ),
+          cache.del(`sub_overview_${tenant._id}`),
+          cache.del(`stats_${tenant._id}`),
+          invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner),
+        ]);
+        summary.expiredTransitions += 1;
+      }
+
+      if (toEmail) {
+        const endRes = await sendReminderStageOnce({
+          subId: sub._id,
+          stage: 'GRACE_END',
+          email: toEmail,
+          sendFn: () =>
+            sendOneTimeRenewalReminderEmail({
               toEmail,
-              ownerName: tenant.businessName,
-              businessName: tenant.businessName,
-              planName,
-              amount: sub.plan?.price || sub.amountPaid || 0,
-              debitDate: sub.endDate,
-              method: tenant.autoPayMethod,
-              mandateId: tenant.autoPayMandateId,
-            });
-            summary.autoPayReminders += 1;
-          }
-        } else if (!isAutoPayActive && !sub.expiryReminderSentAt) {
-          const locked = await Subscription.findOneAndUpdate(
-            { _id: sub._id, expiryReminderSentAt: null },
-            { $set: { expiryReminderSentAt: new Date() } }
-          );
-          if (locked) {
-            const daysLeft = Math.max(1, Math.ceil(msLeft / DAY_MS));
-            await sendExpiryNotificationEmail({
-              toEmail,
-              ownerName: tenant.businessName,
+              ownerName,
               businessName: tenant.businessName,
               planName,
               endDate: sub.endDate,
-              isExpired: false,
-              daysLeft,
-            });
-            summary.expiryWarnings += 1;
-          }
-        }
+              graceEndDate,
+              stage: 'GRACE_END',
+            }),
+        });
+        if (endRes.sent) summary.oneTimeReminders.GRACE_END += 1;
+        else if (endRes.sent === false) summary.failedEmails += 1;
       }
     }
   } catch (err) {
@@ -181,7 +413,7 @@ async function runSubscriptionAndAutoPayCheck() {
 }
 
 function startNotificationScheduler() {
-  // Run once shortly after boot, then every 60 seconds so short test plans trigger expiry/reminders promptly
+  // Startup catch-up within 15s, then check every 60 seconds so server restarts never drop reminders
   setTimeout(() => {
     runSubscriptionAndAutoPayCheck().catch(() => {});
   }, 15000);
@@ -195,4 +427,8 @@ function startNotificationScheduler() {
   }
 }
 
-module.exports = { runSubscriptionAndAutoPayCheck, startNotificationScheduler };
+module.exports = {
+  runSubscriptionAndAutoPayCheck,
+  startNotificationScheduler,
+  sendReminderStageOnce,
+};

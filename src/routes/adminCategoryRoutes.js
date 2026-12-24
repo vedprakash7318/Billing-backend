@@ -8,7 +8,7 @@ router.use(verifyToken, requireAdmin, attachTenant);
 router.get('/', categoryController.getCategories);
 router.get('/:id', categoryController.getCategoryById);
 router.post('/', requireActiveSubscription, categoryController.createCategory);
-router.put('/:id', categoryController.updateCategory);
-router.delete('/:id', categoryController.deleteCategory);
+router.put('/:id', requireActiveSubscription, categoryController.updateCategory);
+router.delete('/:id', requireActiveSubscription, categoryController.deleteCategory);
 
 module.exports = router;

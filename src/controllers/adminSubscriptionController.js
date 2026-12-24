@@ -6,13 +6,27 @@ const Subscription = require('../models/Subscription');
 const GlobalSetting = require('../models/GlobalSetting');
 const AddOnPack = require('../models/AddOnPack');
 const AddOnOrder = require('../models/AddOnOrder');
+const AuditLog = require('../models/AuditLog');
+const PaymentRecord = require('../models/PaymentRecord');
 const cache = require('../utils/cache');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
-const { sendSubscriptionEventEmail, sendAutoPayStatusEmail } = require('../utils/emailService');
+const {
+  sendSubscriptionEventEmail,
+  sendAutoPayStatusEmail,
+  sendSubscriptionLifecycleEmail,
+} = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
-const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
+const {
+  cancelRazorpaySubscriptionSafely,
+  getOrCreateRazorpayPlan,
+  activateOneTimeOrderSubscription,
+  reconcileTenantAutoPayFromRazorpay,
+  reconcileTenantAllRazorpayPayments,
+} = require('../utils/autoPayRenewalHelper');
+const { ensureGstInvoiceForPayment } = require('../utils/gstInvoicePdf');
+const { computeGraceEndDate, computeRetentionDate, formatISTDate } = require('../utils/istTime');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -194,7 +208,7 @@ exports.getSubscriptionOverview = async (req, res) => {
       return res.json({ success: true, data: cachedOverview, fromCache: true });
     }
 
-    const [tenant, availablePlans, history, globalSetting, addOnPacks, rechargeHistory] = await Promise.all([
+    const [tenant, availablePlans, history, paymentRecords, globalSetting, addOnPacks, rechargeHistory] = await Promise.all([
       Tenant.findById(tenantId)
         .populate({
           path: 'currentSubscription',
@@ -206,6 +220,10 @@ exports.getSubscriptionOverview = async (req, res) => {
         .populate('plan', 'name durationType price')
         .sort({ createdAt: -1 })
         .limit(10)
+        .lean(),
+      PaymentRecord.find({ tenant: tenantId, status: 'SUCCESS', amount: { $gt: 0 } })
+        .sort({ createdAt: -1 })
+        .limit(15)
         .lean(),
       GlobalSetting.findOne().lean(),
       AddOnPack.find({ isActive: true }).sort({ sortOrder: 1, price: 1 }).lean(),
@@ -241,19 +259,24 @@ exports.getSubscriptionOverview = async (req, res) => {
     const isAutoPayProtected =
       Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
 
-    if (isAutoPayProtected && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED')) {
+    if (isAutoPayProtected && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED' || sub.status === 'GRACE')) {
       await Promise.all([
-        Tenant.updateOne({ _id: tenantId }, { $set: { status: 'ACTIVE' } }),
+        Tenant.updateOne({ _id: tenantId }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
         Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
         invalidateTenantAuthCache(tenantId, tenant.owner),
       ]);
       tenant.status = 'ACTIVE';
+      tenant.graceEndDate = null;
       sub.status = 'ACTIVE';
     }
 
     const autoPayCheck = evaluateAutoPayEligibility(tenant);
     let daysRemaining = null;
     let isExpired = false;
+    let isGracePeriod = false;
+    let isReadOnly = false;
+    let accessState = 'ACTIVE';
+    let graceEndDate = sub?.graceEndDate || tenant?.graceEndDate || null;
     let canActivate = true;
     let renewalOpenDate = null;
     let renewalDaysLeft = 0;
@@ -264,23 +287,45 @@ exports.getSubscriptionOverview = async (req, res) => {
       const end = new Date(sub.endDate);
       const msLeft = end.getTime() - now.getTime();
       daysRemaining = Math.ceil(msLeft / (1000 * 60 * 60 * 24));
+      if (!graceEndDate && sub.plan?.durationType) {
+        graceEndDate = computeGraceEndDate(end, sub.plan.durationType);
+      }
+      const graceEndMs = graceEndDate ? new Date(graceEndDate).getTime() : end.getTime();
 
-      if ((msLeft <= 0 || sub.status === 'EXPIRED') && isAutoPayProtected) {
+      if ((msLeft <= 0 || sub.status === 'EXPIRED' || sub.status === 'GRACE') && isAutoPayProtected) {
         isExpired = false;
+        isGracePeriod = false;
+        isReadOnly = false;
+        accessState = 'ACTIVE';
         canActivate = true;
         daysRemaining = Math.max(0, daysRemaining);
         stackedDisplay = 'AutoPay Active';
+      } else if (sub.status === 'HALTED' || (msLeft <= 0 && now.getTime() <= graceEndMs)) {
+        isExpired = false;
+        isGracePeriod = true;
+        isReadOnly = true;
+        accessState = 'GRACE';
+        canActivate = true;
+        daysRemaining = 0;
+        const graceDaysLeft = Math.max(1, Math.ceil((graceEndMs - now.getTime()) / (1000 * 60 * 60 * 24)));
+        stackedDisplay = `Grace (${graceDaysLeft}d left)`;
       } else if (msLeft <= 0 || sub.status === 'EXPIRED') {
         isExpired = true;
+        isGracePeriod = false;
+        isReadOnly = true;
+        accessState = 'EXPIRED';
         canActivate = true;
         daysRemaining = 0;
         stackedDisplay = 'Expired';
       } else {
+        accessState =
+          sub.cancelAtCycleEnd || sub.status === 'CANCELLED_AT_CYCLE_END'
+            ? 'CANCELLED_AT_CYCLE_END'
+            : 'ACTIVE';
         if (sub.plan?.durationType === 'MINUTES' || msLeft < 24 * 60 * 60 * 1000) {
           const minsLeft = Math.max(1, Math.ceil(msLeft / 60000));
           stackedDisplay = minsLeft < 60 ? `${minsLeft} min left` : `${Math.ceil(minsLeft / 60)} hr left`;
         } else if (sub.stackedPreviousDays && sub.stackedPreviousDays > 0) {
-          // Stacked breakdown: e.g. 3+30 day left
           stackedDisplay = `${sub.stackedPreviousDays}+${sub.planDays || 30} day left`;
         } else if (daysRemaining > 30) {
           stackedDisplay = `${daysRemaining - 30}+30 day left`;
@@ -288,13 +333,16 @@ exports.getSubscriptionOverview = async (req, res) => {
           stackedDisplay = `${daysRemaining} day left`;
         }
 
-        // Merchants can renew or stack plans anytime! Remaining days are preserved.
         canActivate = true;
         renewalDaysLeft = daysRemaining > 7 ? daysRemaining - 7 : 0;
         if (daysRemaining <= 7) {
           renewalOpenDate = now;
         }
       }
+    } else {
+      isExpired = true;
+      isReadOnly = true;
+      accessState = 'EXPIRED';
     }
 
     const payload = {
@@ -308,14 +356,22 @@ exports.getSubscriptionOverview = async (req, res) => {
             price: sub.plan?.price || 0,
             startDate: sub.startDate,
             endDate: sub.endDate,
+            graceEndDate,
+            dataRetentionUntil: sub.dataRetentionUntil || tenant?.dataRetentionUntil || computeRetentionDate(sub.endDate),
             daysRemaining,
             stackedDisplay,
             stackedPreviousDays: sub.stackedPreviousDays || 0,
             planDays: sub.planDays || 30,
-            status: isExpired ? 'EXPIRED' : sub.status,
+            status: isExpired ? 'EXPIRED' : isGracePeriod ? 'GRACE' : sub.status,
+            accessState,
             isExpired,
+            isGracePeriod,
+            isReadOnly,
             isAutoPayProtected,
+            cancelAtCycleEnd: Boolean(sub.cancelAtCycleEnd || sub.status === 'CANCELLED_AT_CYCLE_END'),
             paymentStatus: sub.paymentStatus,
+            paymentMode: sub.paymentMode || (tenant?.isAutoPayEnabled ? 'AUTOPAY' : 'ONE_TIME'),
+            gstInvoiceNumber: sub.gstInvoiceNumber || '',
             canActivate: true,
             renewalOpenDate,
             renewalDaysLeft,
@@ -323,6 +379,10 @@ exports.getSubscriptionOverview = async (req, res) => {
             autoPayStatus: tenant?.autoPayStatus || (tenant?.isAutoPayEnabled ? 'ACTIVE' : 'INACTIVE'),
           }
         : null,
+      accessState,
+      isGracePeriod,
+      isReadOnly,
+      graceEndDate,
       canActivate: true,
       daysRemaining,
       stackedDisplay,
@@ -337,6 +397,7 @@ exports.getSubscriptionOverview = async (req, res) => {
         method: tenant?.autoPayMethod || 'UPI_AUTOPAY',
         authorizedAt: tenant?.autoPayAuthorizedAt || null,
         failureReason: tenant?.autoPayFailureReason || null,
+        paymentUrl: tenant?.autoPayPaymentUrl || '',
         planId: tenant?.autoPayPlan || null,
         planName: tenant?.autoPayPlanName || sub?.plan?.name || '',
         amount: Number(tenant?.autoPayAmount || autoPayCheck.amount || 0),
@@ -395,8 +456,21 @@ exports.getSubscriptionOverview = async (req, res) => {
         status: h.status,
         amountPaid: h.amountPaid,
         paymentMethod: h.paymentMethod,
+        paymentMode: h.paymentMode || 'ONE_TIME',
         transactionRef: h.transactionRef,
+        gstInvoiceNumber: h.gstInvoiceNumber || '',
         createdAt: h.createdAt,
+      })),
+      paymentRecords: (paymentRecords || []).map((pr) => ({
+        id: pr._id,
+        subscriptionId: pr.subscription ? String(pr.subscription) : null,
+        type: pr.type,
+        planName: pr.planName,
+        amount: pr.amount,
+        paymentMethod: pr.paymentMethod,
+        invoiceNumber: pr.invoiceNumber || '',
+        razorpayPaymentId: pr.razorpayPaymentId || '',
+        createdAt: pr.createdAt,
       })),
     };
 
@@ -457,6 +531,7 @@ exports.createRazorpayOrder = async (req, res) => {
       currency: plan.currency || 'INR',
       receipt: `sub_${tenantId.toString().slice(-6)}_${Date.now().toString().slice(-6)}`,
       notes: {
+        type: 'ADMIN_PLAN_UPGRADE',
         tenantId: tenantId.toString(),
         planId: plan._id.toString(),
         storeName: tenant.businessName,
@@ -524,150 +599,70 @@ exports.verifyRazorpayPayment = async (req, res) => {
       });
     }
 
-    // Idempotency guard: if already processed this payment ID, return success cleanly
-    const existingPaidSub = await Subscription.findOne({ tenant: tenantId, transactionRef: razorpay_payment_id })
-      .populate('plan')
-      .lean();
-    if (existingPaidSub) {
+    try {
+      const result = await activateOneTimeOrderSubscription({
+        tenantId,
+        planId,
+        razorpayOrderId: razorpay_order_id,
+        razorpayPaymentId: razorpay_payment_id,
+        verifiedVia: 'SIGNATURE',
+        performedByName: req.user?.name || '',
+      });
+
+      if (result.alreadyProcessed && result.subscription) {
+        return res.json({
+          success: true,
+          message: `Plan "${result.subscription.plan?.name || 'Active Plan'}" is already activated.`,
+          data: {
+            subscriptionId: result.subscription._id,
+            planName: result.subscription.plan?.name || 'Active Plan',
+            startDate: result.subscription.startDate,
+            endDate: result.subscription.endDate,
+            paymentId: razorpay_payment_id,
+            status: 'ACTIVE',
+          },
+        });
+      }
+
+      if (!result.activated) {
+        return res.status(404).json({ success: false, error: 'Store or Plan not found for activation' });
+      }
+
       return res.json({
         success: true,
-        message: `Plan "${existingPaidSub.plan?.name || 'Active Plan'}" is already activated.`,
+        message: `🎉 Payment successful! Plan "${result.plan.name}" activated. Valid until ${formatISTDate(result.subscription.endDate)}`,
         data: {
-          subscriptionId: existingPaidSub._id,
-          planName: existingPaidSub.plan?.name || 'Active Plan',
-          startDate: existingPaidSub.startDate,
-          endDate: existingPaidSub.endDate,
+          subscriptionId: result.subscription._id,
+          planName: result.plan.name,
+          startDate: result.subscription.startDate,
+          endDate: result.subscription.endDate,
           paymentId: razorpay_payment_id,
+          invoiceNumber: result.invoiceNumber || '',
           status: 'ACTIVE',
         },
       });
+    } catch (dbErr) {
+      await Promise.all([
+        AuditLog.create({
+          action: 'PAYMENT_VERIFIED_DB_RECOVERY_NEEDED',
+          entity: 'Tenant',
+          entityId: tenantId.toString(),
+          performedBy: req.user?.email || 'admin',
+          details: { razorpay_order_id, razorpay_payment_id, planId, error: dbErr.message },
+        }).catch(() => {}),
+        recordPaymentEvent({
+          tenantId,
+          planId,
+          type: 'PLAN_PURCHASE',
+          status: 'PENDING',
+          razorpayPaymentId: razorpay_payment_id,
+          razorpayOrderId: razorpay_order_id,
+          verifiedVia: 'SIGNATURE_RECOVERY_PENDING',
+          notes: `Payment signature verified but DB save hit error: ${dbErr.message}`,
+        }),
+      ]);
+      throw dbErr;
     }
-
-    const [tenant, plan] = await Promise.all([
-      Tenant.findById(tenantId).populate('currentSubscription'),
-      Plan.findById(planId),
-    ]);
-
-    if (!tenant || !plan) {
-      return res.status(404).json({ success: false, error: 'Store or Plan not found for activation' });
-    }
-
-    // Stack dates: preserve existing remaining days (e.g. 3 days of trial + 1 Month)
-    const { startDate, endDate, stackedPreviousDays, planDays } = calculateStackedDates(tenant.currentSubscription, plan);
-
-    const isPaidNewPlan = plan.planType !== 'FREE_TRIAL' && plan.planType !== 'FREE' && Number(plan.price) > 0;
-    const hadActiveSamePlanMandate =
-      Boolean(tenant.isAutoPayEnabled) &&
-      tenant.autoPayStatus === 'ACTIVE' &&
-      tenant.autoPayPlan &&
-      String(tenant.autoPayPlan) === String(plan._id);
-
-    // If admin switched to a different paid plan while an old Razorpay mandate existed, cancel old mandate cleanly so they re-consent to new amount
-    if (tenant.isAutoPayEnabled && !hadActiveSamePlanMandate && tenant.razorpaySubscriptionId) {
-      try {
-        const { client: rzp } = await getRazorpayClientAndCreds();
-        await rzp.subscriptions.cancel(tenant.razorpaySubscriptionId);
-      } catch (cancelErr) {
-        console.warn('Previous Razorpay subscription cancel warning:', cancelErr.message);
-      }
-    }
-
-    const keepAutoPay = isPaidNewPlan && hadActiveSamePlanMandate;
-
-    // Create Subscription record (recorded for Super Admin & Merchant)
-    const newSub = await Subscription.create({
-      tenant: tenantId,
-      plan: plan._id,
-      startDate,
-      endDate,
-      status: 'ACTIVE',
-      paymentStatus: 'PAID',
-      amountPaid: plan.price,
-      stackedPreviousDays,
-      planDays,
-      paymentMethod: 'RAZORPAY',
-      isAutoPayEnabled: keepAutoPay,
-      autoPayMandateId: keepAutoPay ? tenant.autoPayMandateId : undefined,
-      transactionRef: razorpay_payment_id,
-      notes: `Razorpay Order: ${razorpay_order_id} | Payment: ${razorpay_payment_id} | Paid on ${new Date().toLocaleDateString('en-IN')}`,
-    });
-
-    // Update Tenant
-    tenant.currentSubscription = newSub._id;
-    tenant.status = 'ACTIVE';
-    if (!keepAutoPay) {
-      tenant.isAutoPayEnabled = false;
-      tenant.razorpaySubscriptionId = null;
-      if (tenant.autoPayStatus === 'ACTIVE') {
-        tenant.autoPayStatus = 'INACTIVE';
-        tenant.autoPayFailureReason = `Plan changed to ${plan.name} (₹${plan.price}). Please authorize AutoPay for the new plan amount.`;
-      }
-    }
-    // Mark trial as used so it cannot be re-activated
-    if (plan.planType === 'FREE_TRIAL' || plan.price === 0) {
-      tenant.hasUsedTrial = true;
-    }
-
-    await tenant.save();
-
-    // Credit plan's SMS & WhatsApp quotas (Preserving non-expiring booster quota!)
-    await applyPlanQuota(tenantId, plan);
-
-    await recordPaymentEvent({
-      tenantId,
-      planId: plan._id,
-      subscriptionId: newSub._id,
-      businessName: tenant.businessName,
-      ownerName: req.user?.name || tenant.businessName,
-      email: tenant.email || req.user?.email || '',
-      phone: tenant.phone || req.user?.phone || '',
-      type: 'PLAN_PURCHASE',
-      status: 'SUCCESS',
-      amount: plan.price,
-      currency: plan.currency || 'INR',
-      paymentMethod: 'RAZORPAY',
-      planName: plan.name,
-      cycleLabel: formatCycleLabel(plan.durationType, plan.durationValue),
-      razorpayPaymentId: razorpay_payment_id,
-      razorpayOrderId: razorpay_order_id,
-      verifiedVia: 'SIGNATURE',
-      notes: `Plan "${plan.name}" activated (${newSub._id})`,
-    });
-
-    // Invalidate caches (including auth_tenant_* and dashboard stats!)
-    await cache.del(`sub_overview_${tenantId}`);
-    await cache.del(`stats_${tenantId}`);
-    await invalidateTenantAuthCache(tenantId, tenant.owner);
-
-    const adminEmail = tenant.email || req.user?.email;
-    if (adminEmail) {
-      sendSubscriptionEventEmail({
-        toEmail: adminEmail,
-        ownerName: req.user?.name || tenant.businessName,
-        businessName: tenant.businessName,
-        eventTitle: 'Subscription Plan Activated',
-        summaryText: `Aapka "${plan.name}" plan successfully activate ho gaya hai. Remaining trial/plan days bhi naye plan me stack kar diye gaye hain.`,
-        planName: plan.name,
-        amountPaid: plan.price,
-        endDate,
-        paymentMethod: 'RAZORPAY',
-        paymentRef: razorpay_payment_id,
-        notifySuperAdmin: true,
-      }).catch(() => {});
-    }
-
-    return res.json({
-      success: true,
-      message: `🎉 Payment successful! Plan "${plan.name}" activated. Valid until ${endDate.toLocaleDateString('en-IN')}`,
-      data: {
-        subscriptionId: newSub._id,
-        planName: plan.name,
-        startDate,
-        endDate,
-        paymentId: razorpay_payment_id,
-        status: 'ACTIVE',
-      },
-    });
   } catch (error) {
     console.error('verifyRazorpayPayment error:', error);
     return res.status(500).json({
@@ -1088,19 +1083,15 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
     // Primary Real Flow: Razorpay Subscriptions API so checkout displays exact recurring ₹amount + cycle
     if (check.razorpayPeriod) {
       try {
-        const rzpPlan = await razorpay.plans.create({
-          period: check.razorpayPeriod.period,
-          interval: check.razorpayPeriod.interval,
-          item: {
-            name: `${plan.name} (${check.cycleLabel})`,
-            amount: amountInPaise,
-            currency: plan.currency || 'INR',
-            description: `Auto-renewal for ${tenant.businessName}`,
-          },
-          notes: {
-            appPlanId: plan._id.toString(),
-            tenantId: tenantId.toString(),
-          },
+        const rzpPlan = await getOrCreateRazorpayPlan({
+          razorpay,
+          keyId,
+          plan,
+          razorpayPeriod: check.razorpayPeriod,
+          amountInPaise,
+          cycleLabel: check.cycleLabel,
+          businessName: tenant.businessName,
+          tenantId,
         });
 
         // Schedule auto-debit slightly BEFORE expiry for multi-day plans so Razorpay PDN + charge settle before expiration
@@ -1371,17 +1362,24 @@ exports.verifyAutoPayMandate = async (req, res) => {
     tenant.autoPayMethod = resolvedMethod;
     tenant.autoPayAuthorizedAt = new Date();
     tenant.autoPayFailureReason = null;
+    tenant.autoPayPaymentUrl = '';
 
     if (tenant.currentSubscription) {
       await Subscription.findByIdAndUpdate(tenant.currentSubscription._id, {
         isAutoPayEnabled: true,
+        autoRenew: true,
+        autopayStatus: 'ACTIVE',
+        paymentMode: 'AUTOPAY',
+        razorpaySubscriptionId: resolvedSubId || '',
         autoPayMandateId: mandateRef,
+        cancelAtCycleEnd: false,
+        status: 'ACTIVE',
       });
     }
 
     await tenant.save();
 
-    await recordPaymentEvent({
+    const mandatePayRec = await recordPaymentEvent({
       tenantId,
       planId: check.planId,
       subscriptionId: tenant.currentSubscription?._id || null,
@@ -1401,6 +1399,11 @@ exports.verifyAutoPayMandate = async (req, res) => {
       verifiedVia,
       notes: `AutoPay Mandate Activated (${check.planName} • ₹${check.amount} / ${check.cycleLabel})`,
     });
+    await ensureGstInvoiceForPayment(mandatePayRec, {
+      tenant,
+      subscription: tenant.currentSubscription,
+      plan: tenant.currentSubscription?.plan,
+    }).catch(() => null);
     await cache.del(`sub_overview_${tenantId}`);
     await cache.del(`stats_${tenantId}`);
     await invalidateTenantAuthCache(tenantId, tenant.owner);
@@ -1414,7 +1417,7 @@ exports.verifyAutoPayMandate = async (req, res) => {
         status: 'ACTIVE',
         mandateId: mandateRef,
         method: tenant.autoPayMethod,
-        reason: `Locked on ${check.planName}: ₹${check.amount} (${check.cycleLabel})`,
+        reason: `Locked on ${check.planName}: ₹${check.amount} (${check.cycleLabel}). Next auto-debit: ${formatISTDate(check.nextDebitDate)}`,
       }).catch(() => {});
     }
 
@@ -1449,30 +1452,46 @@ exports.verifyAutoPayMandate = async (req, res) => {
   }
 };
 
-// 10. POST Cancel AutoPay Mandate (Also cancels Razorpay Subscription if linked)
+// 10. POST Cancel AutoPay Mandate (Uses Razorpay cancel_at_cycle_end: 1 where supported, preserves paid access)
 exports.cancelAutoPay = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
-    const tenant = await Tenant.findById(tenantId);
+    const tenant = await Tenant.findById(tenantId).populate('currentSubscription');
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
 
-    if (tenant.razorpaySubscriptionId) {
+    const activeSubId = tenant.razorpaySubscriptionId;
+    let rzpCancelMode = 'LOCAL_ONLY';
+
+    if (activeSubId) {
       try {
         const { client: razorpay } = await getRazorpayClientAndCreds();
-        await razorpay.subscriptions.cancel(tenant.razorpaySubscriptionId);
+        const result = await cancelRazorpaySubscriptionSafely(razorpay, activeSubId);
+        rzpCancelMode = result?.cancelMode || 'CANCEL_AT_CYCLE_END';
       } catch (rzpErr) {
         console.warn('Razorpay subscription cancel notice:', rzpErr?.error?.description || rzpErr.message);
       }
     }
 
+    const reasonText = req.body.reason || 'Cancelled by store admin';
     tenant.isAutoPayEnabled = false;
     tenant.autoPayStatus = 'CANCELLED';
-    tenant.autoPayFailureReason = req.body.reason || 'Cancelled by store admin';
-    tenant.razorpaySubscriptionId = null;
+    tenant.autoPayFailureReason = reasonText;
+    // Keep razorpaySubscriptionId reference if cancel_at_cycle_end so webhook/reconcile recognizes it
+    if (rzpCancelMode === 'IMMEDIATE' || rzpCancelMode === 'LOCAL_ONLY') {
+      tenant.razorpaySubscriptionId = null;
+    }
 
-    if (tenant.currentSubscription) {
-      await Subscription.findByIdAndUpdate(tenant.currentSubscription, {
+    const currentSub = tenant.currentSubscription;
+    let exactEndDate = currentSub?.endDate || new Date();
+    const isStillPaid = new Date(exactEndDate) > new Date();
+
+    if (currentSub) {
+      await Subscription.findByIdAndUpdate(currentSub._id, {
         isAutoPayEnabled: false,
+        autoRenew: false,
+        autopayStatus: 'CANCELLED',
+        cancelAtCycleEnd: isStillPaid,
+        status: isStillPaid ? 'CANCELLED_AT_CYCLE_END' : 'CANCELLED',
       });
     }
 
@@ -1482,28 +1501,35 @@ exports.cancelAutoPay = async (req, res) => {
     await invalidateTenantAuthCache(tenantId, tenant.owner);
 
     const adminEmail = tenant.email || req.user?.email;
+    const endDateFormatted = formatISTDate(exactEndDate);
     if (adminEmail) {
-      sendAutoPayStatusEmail({
+      sendSubscriptionLifecycleEmail({
         toEmail: adminEmail,
         ownerName: req.user?.name || tenant.businessName,
         businessName: tenant.businessName,
-        status: 'CANCELLED',
-        mandateId: tenant.autoPayMandateId,
-        method: tenant.autoPayMethod,
-        reason: tenant.autoPayFailureReason,
+        eventType: 'CANCELLED_AT_CYCLE_END',
+        planName: tenant.autoPayPlanName || 'Subscription Plan',
+        endDate: exactEndDate,
+        reason: reasonText,
       }).catch(() => {});
     }
 
     return res.json({
       success: true,
-      message: 'UPI AutoPay mandate cancelled. Ab plan expiry par koi auto-debit nahi hoga.',
+      message: isStillPaid
+        ? `Auto-renewal cancelled. Your plan remains active until ${endDateFormatted}.`
+        : 'UPI AutoPay mandate cancelled. No further auto-debits will occur.',
       data: {
         isEnabled: false,
         isAutoPayEnabled: false,
+        autoRenew: false,
+        cancelAtCycleEnd: isStillPaid,
+        accessUntil: exactEndDate,
+        accessUntilFormatted: endDateFormatted,
         status: 'CANCELLED',
         autoPayStatus: 'CANCELLED',
         mandateId: tenant.autoPayMandateId || null,
-        razorpaySubscriptionId: null,
+        razorpaySubscriptionId: tenant.razorpaySubscriptionId || null,
         planName: tenant.autoPayPlanName || '',
         amount: tenant.autoPayAmount || 0,
         cycle: tenant.autoPayCycle || '',
@@ -1521,12 +1547,21 @@ exports.cancelAutoPay = async (req, res) => {
   }
 };
 
-// 11. GET Sync AutoPay Status
+// 11. GET Sync AutoPay Status (Live sync from Razorpay where subscription ID exists)
 exports.syncAutoPayStatus = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
-    const tenant = await Tenant.findById(tenantId);
+    let tenant = await Tenant.findById(tenantId);
     if (!tenant) return res.status(404).json({ success: false, error: 'Store not found' });
+
+    if (tenant.razorpaySubscriptionId) {
+      try {
+        await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: true });
+        tenant = (await Tenant.findById(tenantId)) || tenant;
+      } catch (syncErr) {
+        console.warn('Live Razorpay sync notice:', syncErr.message);
+      }
+    }
 
     return res.json({
       success: true,
@@ -1534,13 +1569,85 @@ exports.syncAutoPayStatus = async (req, res) => {
         isAutoPayEnabled: Boolean(tenant.isAutoPayEnabled),
         autoPayStatus: tenant.autoPayStatus || 'INACTIVE',
         autoPayMandateId: tenant.autoPayMandateId,
+        razorpaySubscriptionId: tenant.razorpaySubscriptionId || null,
         autoPayMethod: tenant.autoPayMethod,
         authorizedAt: tenant.autoPayAuthorizedAt,
         failureReason: tenant.autoPayFailureReason,
+        paymentUrl: tenant.autoPayPaymentUrl || '',
       },
     });
   } catch (error) {
     console.error('syncAutoPayStatus error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to sync AutoPay status' });
+  }
+};
+
+// 12. POST Reconcile Store Payments with Razorpay (safe idempotent admin sync)
+exports.reconcileOwnPayments = async (req, res) => {
+  try {
+    const tenantId = req.tenant._id;
+    const { razorpayPaymentId, razorpayOrderId } = req.body || {};
+
+    const result = await reconcileTenantAllRazorpayPayments(tenantId, {
+      orderId: razorpayOrderId || '',
+      paymentId: razorpayPaymentId || '',
+      performedBy: req.user?.email || req.user?._id?.toString() || 'store-admin',
+    });
+
+    await cache.del(`sub_overview_${tenantId}`);
+    await cache.del(`stats_${tenantId}`);
+    await invalidateTenantAuthCache(tenantId, req.tenant?.owner);
+
+    const renewedOrActivated = (result.actions || []).filter((a) => a.renewed || a.activated || a.renewedAny).length;
+    return res.json({
+      success: true,
+      message: renewedOrActivated > 0 || result.generatedInvoices > 0
+        ? `Synced ${renewedOrActivated} subscription/payment update(s) & ${result.generatedInvoices || 0} GST invoice(s) from Razorpay.`
+        : 'Subscription and payment records are already up to date with Razorpay.',
+      data: result,
+    });
+  } catch (error) {
+    console.error('reconcileOwnPayments error:', error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to reconcile payments with Razorpay',
+    });
+  }
+};
+
+// 13. GET Download SaaS GST Invoice PDF for a PaymentRecord
+exports.downloadSaasGstInvoicePdf = async (req, res) => {
+  try {
+    const tenantId = req.tenant._id;
+    const { paymentId } = req.params;
+
+    const payment = await PaymentRecord.findOne({ _id: paymentId, tenant: tenantId }).lean();
+    if (!payment) {
+      return res.status(404).json({ success: false, error: 'Payment record not found' });
+    }
+    if (payment.status !== 'SUCCESS') {
+      return res.status(400).json({ success: false, error: 'GST Invoice is only available for successful payments' });
+    }
+
+    const [tenant, subDoc] = await Promise.all([
+      Tenant.findById(tenantId).lean(),
+      payment.subscription ? Subscription.findById(payment.subscription).populate('plan').lean() : Promise.resolve(null),
+    ]);
+    const invoiceResult = await ensureGstInvoiceForPayment(payment, {
+      tenant,
+      subscription: subDoc,
+      plan: subDoc?.plan || null,
+    });
+
+    const filename = `${invoiceResult?.invoiceNumber || `Invoice-${paymentId}`}.pdf`;
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(invoiceResult.pdfBuffer);
+  } catch (error) {
+    console.error('downloadSaasGstInvoicePdf error:', error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to generate GST Invoice PDF',
+    });
   }
 };

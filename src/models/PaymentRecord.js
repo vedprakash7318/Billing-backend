@@ -30,6 +30,21 @@ const paymentRecordSchema = new mongoose.Schema(
     razorpaySubscriptionId: { type: String, trim: true, default: '' },
     verifiedVia: { type: String, trim: true, default: 'SIGNATURE' },
     notes: { type: String, trim: true, default: '' },
+    // SaaS GST Invoice fields (generated strictly once per successful payment)
+    invoiceNumber: { type: String, trim: true, default: '' },
+    subtotalAmount: { type: Number, default: 0 },
+    gstRate: { type: Number, default: 18 },
+    gstAmount: { type: Number, default: 0 },
+    cgstAmount: { type: Number, default: 0 },
+    sgstAmount: { type: Number, default: 0 },
+    igstAmount: { type: Number, default: 0 },
+    customerGstin: { type: String, trim: true, default: '' },
+    billingCycleLabel: { type: String, trim: true, default: '' },
+    invoiceDate: { type: Date, default: null },
+    invoiceGeneratedAt: { type: Date, default: null },
+    invoiceEmailSentAt: { type: Date, default: null },
+    invoiceEmailStatus: { type: String, enum: ['', 'SENT', 'FAILED'], default: '' },
+    invoiceEmailError: { type: String, trim: true, default: '' },
   },
   { timestamps: true }
 );
@@ -38,5 +53,6 @@ paymentRecordSchema.index({ createdAt: -1 });
 paymentRecordSchema.index({ tenant: 1, createdAt: -1 });
 paymentRecordSchema.index({ type: 1, status: 1, createdAt: -1 });
 paymentRecordSchema.index({ razorpayPaymentId: 1 });
+paymentRecordSchema.index({ invoiceNumber: 1 }, { sparse: true });
 
 module.exports = mongoose.model('PaymentRecord', paymentRecordSchema);

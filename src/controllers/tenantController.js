@@ -7,12 +7,15 @@ const Subscription = require('../models/Subscription');
 const AuditLog = require('../models/AuditLog');
 const AddOnOrder = require('../models/AddOnOrder');
 const PaymentRecord = require('../models/PaymentRecord');
+const ProcessedWebhook = require('../models/ProcessedWebhook');
 const cache = require('../utils/cache');
 const { calculateSubscriptionDates } = require('../utils/duration');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
+const { reconcileTenantAllRazorpayPayments, reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
+const { runSubscriptionAndAutoPayCheck } = require('../utils/notificationScheduler');
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -138,7 +141,7 @@ exports.getTenantById = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Tenant not found' });
     }
 
-    const [subscriptions, payments] = await Promise.all([
+    const [subscriptions, payments, processedWebhooks, reconciliationLogs] = await Promise.all([
       Subscription.find({ tenant: tenant._id })
         .sort({ createdAt: -1 })
         .populate('plan')
@@ -147,11 +150,26 @@ exports.getTenantById = async (req, res) => {
         .sort({ createdAt: -1 })
         .limit(50)
         .lean(),
+      ProcessedWebhook.find({ tenant: tenant._id })
+        .sort({ createdAt: -1 })
+        .limit(20)
+        .lean(),
+      AuditLog.find({ entity: 'Tenant', entityId: tenant._id.toString(), action: 'RECONCILE_RAZORPAY' })
+        .sort({ createdAt: -1 })
+        .limit(10)
+        .lean(),
     ]);
 
     return res.json({
       success: true,
-      data: { ...tenant, id: tenant._id, subscriptions, payments },
+      data: {
+        ...tenant,
+        id: tenant._id,
+        subscriptions,
+        payments,
+        processedWebhooks,
+        reconciliationLogs,
+      },
     });
   } catch (error) {
     console.error('getTenantById error:', error);
@@ -522,5 +540,103 @@ exports.grantBooster = async (req, res) => {
   } catch (error) {
     console.error('grantBooster error:', error);
     return res.status(500).json({ success: false, error: error.message || 'Failed to grant booster' });
+  }
+};
+
+// Super Admin: Manual / Idempotent Payment & Subscription Reconciliation with Razorpay
+exports.reconcileTenantPayments = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { orderId = '', paymentId = '' } = req.body || {};
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ success: false, error: 'Invalid tenant ID' });
+    }
+
+    const result = await reconcileTenantAllRazorpayPayments(id, {
+      orderId,
+      paymentId,
+      performedBy: req.user?.email || 'super-admin',
+    });
+
+    await cache.delPattern(`*${id}*`);
+    await cache.flush();
+
+    return res.json({
+      success: true,
+      message: 'Razorpay payment & subscription reconciliation completed safely.',
+      data: result,
+    });
+  } catch (error) {
+    console.error('reconcileTenantPayments error:', error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to reconcile payments with Razorpay',
+    });
+  }
+};
+
+// Super Admin: Run live AutoPay & Expiry check across all due/active AutoPay stores right now
+exports.runAutoPaySyncAll = async (req, res) => {
+  try {
+    const apTenants = await Tenant.find({
+      status: { $ne: 'SUSPENDED' },
+      $or: [
+        { isAutoPayEnabled: true },
+        { razorpaySubscriptionId: { $nin: [null, ''] } },
+      ],
+    })
+      .populate('owner', 'name email phone')
+      .populate({ path: 'currentSubscription', populate: { path: 'plan' } })
+      .lean();
+
+    const perStore = [];
+    let renewedCount = 0;
+    let healedTrialCount = 0;
+    let failedOrPendingCount = 0;
+
+    for (const t of apTenants) {
+      const r = await reconcileTenantAutoPayFromRazorpay(t, { bypassThrottle: true });
+      if (r.renewedAny) renewedCount += 1;
+      if (r.healedInvalidTrialAutoPay) healedTrialCount += 1;
+      if (['pending', 'halted', 'cancelled', 'paused'].includes(r.rzpSubStatus)) {
+        failedOrPendingCount += 1;
+      }
+      perStore.push({
+        tenantId: t._id,
+        businessName: t.businessName,
+        subId: t.razorpaySubscriptionId || null,
+        ...r,
+      });
+    }
+
+    const schedulerSummary = await runSubscriptionAndAutoPayCheck();
+
+    await AuditLog.create({
+      action: 'RUN_AUTOPAY_SYNC_ALL',
+      entity: 'System',
+      entityId: 'autopay-sync',
+      performedBy: req.user?.email || 'super-admin',
+      details: { renewedCount, healedTrialCount, failedOrPendingCount, totalChecked: apTenants.length, schedulerSummary },
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: `Checked ${apTenants.length} AutoPay store(s): ${renewedCount} renewed, ${failedOrPendingCount} pending/failed on Razorpay, ${healedTrialCount} legacy trial(s) healed.`,
+      data: {
+        checkedAutoPayStores: apTenants.length,
+        renewedCount,
+        healedTrialCount,
+        failedOrPendingCount,
+        perStore,
+        schedulerSummary,
+      },
+    });
+  } catch (error) {
+    console.error('runAutoPaySyncAll error:', error);
+    return res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to run AutoPay sync across stores',
+    });
   }
 };

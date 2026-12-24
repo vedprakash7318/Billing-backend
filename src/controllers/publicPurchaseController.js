@@ -1,14 +1,19 @@
 const crypto = require('crypto');
 const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const Plan = require('../models/Plan');
 const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const GlobalSetting = require('../models/GlobalSetting');
 const DemoRequest = require('../models/DemoRequest');
+const PendingPurchase = require('../models/PendingPurchase');
+const PaymentRecord = require('../models/PaymentRecord');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, notifySuperAdminNewStore } = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
+const { ensureGstInvoiceForPayment } = require('../utils/gstInvoicePdf');
+const { formatDurationLabel } = require('../utils/duration');
 
 function validateSignupInput(body) {
   const { businessName, ownerName, email, phone, password, planId } = body || {};
@@ -74,6 +79,19 @@ exports.bookDemo = async (req, res) => {
       source: 'WEBSITE',
     });
 
+    if (paymentRecord?._id) {
+      await PaymentRecord.updateOne(
+        { _id: paymentRecord._id },
+        {
+          $set: {
+            invoiceEmailSentAt: emailResult?.sent ? new Date() : null,
+            invoiceEmailStatus: emailResult?.sent ? 'SENT' : 'FAILED',
+            invoiceEmailError: emailResult?.sent ? '' : (emailResult?.reason || ''),
+          },
+        }
+      ).catch(() => {});
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Demo request submitted! Hamari team aapse jaldi contact karegi.',
@@ -131,6 +149,30 @@ exports.createPurchaseOrder = async (req, res) => {
         businessName: req.body.businessName.trim().slice(0, 60),
       },
     });
+
+    // Store hashed pending purchase so webhook can still provision if customer closes browser mid-checkout
+    const pwdHash = await bcrypt.hash(String(req.body.password), 10);
+    await PendingPurchase.findOneAndUpdate(
+      { razorpayOrderId: order.id },
+      {
+        $set: {
+          razorpayOrderId: order.id,
+          plan: plan._id,
+          businessName: req.body.businessName.trim(),
+          ownerName: req.body.ownerName.trim(),
+          email: cleanEmail,
+          phone: (req.body.phone || '').trim(),
+          passwordHash: pwdHash,
+          address: (req.body.address || '').trim(),
+          city: (req.body.city || '').trim(),
+          state: (req.body.state || '').trim(),
+          pincode: (req.body.pincode || '').trim(),
+          gstin: (req.body.gstin || '').trim().toUpperCase(),
+          status: 'PENDING',
+        },
+      },
+      { upsert: true }
+    ).catch(() => {});
 
     return res.json({
       success: true,
@@ -249,11 +291,17 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       paymentMethod: 'RAZORPAY',
       amountPaid: plan.price,
       transactionRef: razorpay_payment_id,
+      razorpayOrderId: razorpay_order_id,
       notes: `Self-serve Website Purchase (Order: ${razorpay_order_id}, Payment: ${razorpay_payment_id})`,
       performedBy: cleanEmail,
     });
 
-    await recordPaymentEvent({
+    await PendingPurchase.updateOne(
+      { razorpayOrderId: razorpay_order_id },
+      { $set: { status: 'COMPLETED', completedTenant: tenant._id, completedAt: new Date() } }
+    ).catch(() => {});
+
+    const paymentRecord = await recordPaymentEvent({
       tenantId: tenant._id,
       planId: plan._id,
       subscriptionId: subscription._id,
@@ -267,11 +315,17 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       currency: plan.currency || 'INR',
       paymentMethod: 'RAZORPAY',
       planName: plan.name,
+      cycleLabel: formatDurationLabel(plan.durationType, plan.durationValue),
       razorpayPaymentId: razorpay_payment_id,
       razorpayOrderId: razorpay_order_id,
       verifiedVia: 'SIGNATURE',
       notes: 'Website Self-Serve Store Activation',
     });
+
+    const invoiceBundle = await ensureGstInvoiceForPayment(paymentRecord, { tenant, subscription, plan }).catch(() => null);
+    if (invoiceBundle?.invoiceNumber) {
+      await Subscription.updateOne({ _id: subscription._id }, { $set: { gstInvoiceNumber: invoiceBundle.invoiceNumber } }).catch(() => {});
+    }
 
     const links = await resolveAppLinks();
     const [emailResult] = await Promise.all([
@@ -281,9 +335,15 @@ exports.verifyAndActivatePurchase = async (req, res) => {
         businessName: tenant.businessName,
         password,
         planName: plan.name,
+        startDate: subscription.startDate,
         endDate: subscription.endDate,
         amountPaid: plan.price,
         paymentRef: razorpay_payment_id,
+        paymentModeLabel: 'One-Time Payment (Razorpay)',
+        billingCycle: formatDurationLabel(plan.durationType, plan.durationValue),
+        invoiceNumber: invoiceBundle?.invoiceNumber || '',
+        attachmentBase64: invoiceBundle?.attachmentBase64 || '',
+        attachmentName: invoiceBundle?.attachmentName || '',
         appDownloadUrl: links.appDownloadUrl,
         adminWebUrl: links.adminWebUrl,
       }),
@@ -299,6 +359,19 @@ exports.verifyAndActivatePurchase = async (req, res) => {
         source: 'Website Self-Purchase',
       }).catch(() => {}),
     ]);
+
+    if (paymentRecord?._id) {
+      await PaymentRecord.updateOne(
+        { _id: paymentRecord._id },
+        {
+          $set: {
+            invoiceEmailSentAt: emailResult?.sent ? new Date() : null,
+            invoiceEmailStatus: emailResult?.sent ? 'SENT' : 'FAILED',
+            invoiceEmailError: emailResult?.sent ? '' : (emailResult?.reason || ''),
+          },
+        }
+      ).catch(() => {});
+    }
 
     return res.status(201).json({
       success: true,
@@ -398,6 +471,19 @@ exports.activateFreePurchase = async (req, res) => {
         source: 'Website Free Trial',
       }).catch(() => {}),
     ]);
+
+    if (paymentRecord?._id) {
+      await PaymentRecord.updateOne(
+        { _id: paymentRecord._id },
+        {
+          $set: {
+            invoiceEmailSentAt: emailResult?.sent ? new Date() : null,
+            invoiceEmailStatus: emailResult?.sent ? 'SENT' : 'FAILED',
+            invoiceEmailError: emailResult?.sent ? '' : (emailResult?.reason || ''),
+          },
+        }
+      ).catch(() => {});
+    }
 
     return res.status(201).json({
       success: true,

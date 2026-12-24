@@ -9,7 +9,7 @@ router.get('/generate-code', productController.generateCode);
 router.get('/', productController.getProducts);
 router.get('/:id', productController.getProductById);
 router.post('/', requireActiveSubscription, productController.createProduct);
-router.put('/:id', productController.updateProduct);
-router.delete('/:id', productController.deleteProduct);
+router.put('/:id', requireActiveSubscription, productController.updateProduct);
+router.delete('/:id', requireActiveSubscription, productController.deleteProduct);
 
 module.exports = router;

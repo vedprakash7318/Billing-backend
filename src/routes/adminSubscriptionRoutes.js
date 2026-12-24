@@ -16,5 +16,7 @@ router.post('/setup-autopay-order', adminSubscriptionController.setupAutoPayMand
 router.post('/verify-autopay-mandate', adminSubscriptionController.verifyAutoPayMandate);
 router.post('/cancel-autopay', adminSubscriptionController.cancelAutoPay);
 router.get('/sync-autopay-status', adminSubscriptionController.syncAutoPayStatus);
+router.post('/reconcile', adminSubscriptionController.reconcileOwnPayments);
+router.get('/invoice/:paymentId/pdf', adminSubscriptionController.downloadSaasGstInvoicePdf);
 
 module.exports = router;

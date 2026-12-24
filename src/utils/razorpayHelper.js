@@ -3,7 +3,8 @@ const Razorpay = require('razorpay');
 function resolveRazorpayCredentials() {
   const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
   const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-  return { keyId, keySecret };
+  const webhookSecret = (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim();
+  return { keyId, keySecret, webhookSecret };
 }
 
 async function getRazorpayClientAndCreds() {

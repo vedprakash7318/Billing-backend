@@ -568,3 +568,59 @@ exports.sendInvoiceReceipt = async (req, res) => {
   }
 };
 
+// Export Invoices CSV (Remains accessible during Grace Period for data portability)
+exports.exportInvoicesCsv = async (req, res) => {
+  try {
+    const tenantId = req.tenant._id;
+    const invoices = await Invoice.find({ tenant: tenantId, isDeleted: { $ne: true } })
+      .sort({ createdAt: -1 })
+      .limit(5000)
+      .lean();
+
+    const csvEscape = (val) => {
+      const str = String(val ?? '');
+      if (/[",\n\r]/.test(str)) {
+        return `"${str.replace(/"/g, '""')}"`;
+      }
+      return str;
+    };
+
+    const headers = [
+      'Invoice Number',
+      'Date',
+      'Customer Name',
+      'Customer Phone',
+      'Subtotal',
+      'Discount',
+      'Tax',
+      'Total Amount',
+      'Payment Method',
+      'Payment Status',
+    ];
+
+    const rows = [headers.join(',')];
+    for (const inv of invoices) {
+      const line = [
+        csvEscape(inv.invoiceNumber),
+        csvEscape(inv.createdAt ? new Date(inv.createdAt).toISOString() : ''),
+        csvEscape(inv.customerName || 'Walk-in'),
+        csvEscape(inv.customerPhone || ''),
+        Number(inv.subtotal || 0).toFixed(2),
+        Number(inv.discount || 0).toFixed(2),
+        Number(inv.taxTotal || 0).toFixed(2),
+        Number(inv.totalAmount || 0).toFixed(2),
+        csvEscape(inv.paymentMethod || ''),
+        csvEscape(inv.paymentStatus || ''),
+      ];
+      rows.push(line.join(','));
+    }
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="invoices_export_${Date.now()}.csv"`);
+    return res.send(rows.join('\r\n'));
+  } catch (error) {
+    console.error('exportInvoicesCsv error:', error);
+    return res.status(500).json({ success: false, error: error.message || 'Failed to export invoices' });
+  }
+};
+

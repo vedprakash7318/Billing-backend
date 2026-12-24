@@ -30,6 +30,10 @@ const planSchema = new mongoose.Schema(
     freeSmsQuota: { type: Number, default: 0 },
     isWhatsAppEnabled: { type: Boolean, default: false },
     freeWhatsAppQuota: { type: Number, default: 0 },
+    // Cached Razorpay Plan ID mapping (keeps pricing unchanged; avoids creating duplicate Razorpay plans)
+    razorpayPlanId: { type: String, trim: true, default: '' },
+    razorpayPlanKeyMode: { type: String, enum: ['', 'TEST', 'LIVE'], default: '' },
+    razorpayPlanMeta: { type: String, trim: true, default: '' },
     sortOrder: { type: Number, default: 0 },
   },
   { timestamps: true }

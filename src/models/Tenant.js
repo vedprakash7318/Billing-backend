@@ -16,7 +16,7 @@ const tenantSchema = new mongoose.Schema(
     currency: { type: String, default: 'INR' },
     status: {
       type: String,
-      enum: ['ACTIVE', 'TRIAL', 'EXPIRED', 'SUSPENDED'],
+      enum: ['ACTIVE', 'TRIAL', 'GRACE', 'EXPIRED', 'SUSPENDED'],
       default: 'ACTIVE',
     },
     currentSubscription: { type: mongoose.Schema.Types.ObjectId, ref: 'Subscription' },
@@ -24,7 +24,7 @@ const tenantSchema = new mongoose.Schema(
     isAutoPayEnabled: { type: Boolean, default: false },
     autoPayStatus: {
       type: String,
-      enum: ['INACTIVE', 'ACTIVE', 'CANCELLED', 'PAYMENT_FAILED'],
+      enum: ['INACTIVE', 'ACTIVE', 'CANCELLED', 'REVOKED', 'PAUSED', 'PAYMENT_FAILED'],
       default: 'INACTIVE',
     },
     autoPayMandateId: { type: String, trim: true },
@@ -36,6 +36,9 @@ const tenantSchema = new mongoose.Schema(
     autoPayMethod: { type: String, default: 'UPI' },
     autoPayAuthorizedAt: { type: Date },
     autoPayFailureReason: { type: String, trim: true },
+    autoPayPaymentUrl: { type: String, trim: true, default: '' },
+    graceEndDate: { type: Date, default: null },
+    dataRetentionUntil: { type: Date, default: null },
     // Live SMS & WhatsApp balance quotas (Split into Plan Quota & Non-Expiring Booster)
     smsPlanBalance: { type: Number, default: 0 },
     smsBoosterBalance: { type: Number, default: 0 },

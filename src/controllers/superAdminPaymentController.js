@@ -131,6 +131,7 @@ exports.getPaymentRecords = async (req, res) => {
         { email: { $regex: safe, $options: 'i' } },
         { phone: { $regex: safe, $options: 'i' } },
         { planName: { $regex: safe, $options: 'i' } },
+        { invoiceNumber: { $regex: safe, $options: 'i' } },
         { razorpayPaymentId: { $regex: safe, $options: 'i' } },
         { razorpayOrderId: { $regex: safe, $options: 'i' } },
         { razorpaySubscriptionId: { $regex: safe, $options: 'i' } },
@@ -196,7 +197,7 @@ exports.getAutoPayUsers = async (req, res) => {
     } else if (autoPayStatus === 'ALL') {
       filter.$or = [
         { isAutoPayEnabled: true },
-        { autoPayStatus: { $in: ['ACTIVE', 'CANCELLED', 'PAYMENT_FAILED'] } },
+        { autoPayStatus: { $in: ['ACTIVE', 'CANCELLED', 'REVOKED', 'PAUSED', 'PAYMENT_FAILED'] } },
       ];
     } else {
       filter.autoPayStatus = autoPayStatus;

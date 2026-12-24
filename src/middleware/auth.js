@@ -2,6 +2,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Tenant = require('../models/Tenant');
 const cache = require('../utils/cache');
+const { computeGraceEndDate } = require('../utils/istTime');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
 const AUTH_CACHE_TTL = 60; // seconds (invalidated automatically on profile/tenant mutations)
@@ -137,15 +138,25 @@ const attachTenant = async (req, res, next) => {
       return res.status(403).json({ success: false, error: 'Store access has been suspended by Super Admin' });
     }
 
-    // Check Subscription status and calculate expiry
+    // Check Subscription status and calculate 3-state access (ACTIVE | GRACE | EXPIRED)
     const now = new Date();
     let currentSub = tenant.currentSubscription;
+    const isPaidNonTrialSub =
+      Boolean(currentSub) &&
+      currentSub.status !== 'TRIAL' &&
+      Number(currentSub?.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
     let isAutoPayActive =
-      Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
-    let isExpired =
+      Boolean(tenant.isAutoPayEnabled) &&
+      tenant.autoPayStatus === 'ACTIVE' &&
+      Boolean(tenant.razorpaySubscriptionId) &&
+      isPaidNonTrialSub;
+    const rawSubExpired =
       !currentSub ||
       currentSub.status === 'EXPIRED' ||
+      currentSub.status === 'GRACE' ||
+      currentSub.status === 'HALTED' ||
       tenant.status === 'EXPIRED' ||
+      tenant.status === 'GRACE' ||
       (currentSub.endDate && new Date(currentSub.endDate) < now);
 
     // Pre-expiry sync (<24h left) OR expired sync when AutoPay is active
@@ -153,7 +164,7 @@ const attachTenant = async (req, res, next) => {
     const shouldReconcileAutoPay =
       isAutoPayActive &&
       tenant.razorpaySubscriptionId &&
-      (isExpired || (msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000));
+      (rawSubExpired || (msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000));
 
     if (shouldReconcileAutoPay) {
       const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
@@ -167,39 +178,85 @@ const attachTenant = async (req, res, next) => {
       if (refreshed) {
         tenant = refreshed;
         currentSub = tenant.currentSubscription;
-        isAutoPayActive = Boolean(tenant.isAutoPayEnabled) && tenant.autoPayStatus === 'ACTIVE';
+        const refreshedPaid =
+          Boolean(currentSub) &&
+          currentSub.status !== 'TRIAL' &&
+          Number(currentSub?.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
+        isAutoPayActive =
+          Boolean(tenant.isAutoPayEnabled) &&
+          tenant.autoPayStatus === 'ACTIVE' &&
+          Boolean(tenant.razorpaySubscriptionId) &&
+          refreshedPaid;
       }
     }
 
-    // Never expire or pause billing while an active AutoPay mandate is awaiting/processing renewal
-    if (isAutoPayActive && currentSub) {
+    let accessState = 'ACTIVE';
+    let isGracePeriod = false;
+    let isReadOnly = false;
+    let isExpired = false;
+    let graceEndDate =
+      tenant.graceEndDate ||
+      currentSub?.graceEndDate ||
+      (currentSub?.endDate ? computeGraceEndDate(currentSub.endDate, currentSub?.plan?.durationType) : null);
+
+    // Never expire or pause billing while an active AutoPay mandate is awaiting/processing renewal (unless HALTED)
+    if (isAutoPayActive && currentSub && currentSub.status !== 'HALTED') {
+      accessState = 'ACTIVE';
+      isGracePeriod = false;
+      isReadOnly = false;
       isExpired = false;
       if (tenant.status === 'EXPIRED' || currentSub.status === 'EXPIRED') {
         const Subscription = require('../models/Subscription');
         await Promise.all([
-          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE' } }),
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
           Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'ACTIVE' } }),
           invalidateTenantAuthCache(tenant._id, tenant.owner),
         ]);
         tenant.status = 'ACTIVE';
         currentSub.status = 'ACTIVE';
       }
-    } else {
-      isExpired =
-        !currentSub ||
-        currentSub.status === 'EXPIRED' ||
-        tenant.status === 'EXPIRED' ||
-        (currentSub.endDate && new Date(currentSub.endDate) < now);
+    } else if (!currentSub) {
+      accessState = 'EXPIRED';
+      isExpired = true;
+      isReadOnly = true;
+    } else if (currentSub.status === 'EXPIRED' || tenant.status === 'EXPIRED') {
+      accessState = 'EXPIRED';
+      isExpired = true;
+      isReadOnly = true;
+    } else if (
+      currentSub.status === 'HALTED' ||
+      currentSub.status === 'GRACE' ||
+      tenant.status === 'GRACE' ||
+      (currentSub.endDate && new Date(currentSub.endDate) < now)
+    ) {
+      if (graceEndDate && now <= new Date(graceEndDate)) {
+        accessState = 'GRACE';
+        isGracePeriod = true;
+        isReadOnly = true;
+        isExpired = true;
+      } else {
+        accessState = 'EXPIRED';
+        isGracePeriod = false;
+        isReadOnly = true;
+        isExpired = true;
+      }
     }
 
+    req.subscriptionAccessState = accessState;
+    req.isGracePeriod = isGracePeriod;
+    req.isReadOnly = isReadOnly;
     req.isSubscriptionExpired = isExpired;
+    req.graceEndDate = graceEndDate;
 
-    // RULE: If employee (STAFF) attempts access when subscription is expired, block them completely
-    if (req.user.role === 'STAFF' && isExpired) {
+    // During GRACE period, Staff can log in for read-only view/export; write routes remain blocked by requireActiveSubscription.
+    // Once Grace Period ends (accessState === 'EXPIRED'), block Staff completely until Store Admin renews.
+    if (req.user.role === 'STAFF' && accessState === 'EXPIRED') {
       return res.status(403).json({
         success: false,
-        error: 'Store subscription has expired. Please contact Store Admin to renew the subscription.',
+        error: 'Store subscription and grace period have expired. Please contact Store Admin to renew the subscription.',
         isSubscriptionExpired: true,
+        isGracePeriod: false,
+        subscriptionAccessState: 'EXPIRED',
       });
     }
 
@@ -211,11 +268,18 @@ const attachTenant = async (req, res, next) => {
 };
 
 const requireActiveSubscription = (req, res, next) => {
-  if (req.isSubscriptionExpired) {
+  if (req.isGracePeriod || req.isSubscriptionExpired) {
+    const errorMsg = req.isGracePeriod
+      ? 'Account is currently in Grace Period (Read-Only mode). Viewing existing bills and exporting data remain available, while creating or modifying bills/products is paused until renewal.'
+      : 'Your subscription plan has expired. Please renew or activate a plan to add products, categories, or create new bills.';
     return res.status(403).json({
       success: false,
-      error: 'Your subscription plan has expired. Please renew or activate a plan to add products, categories, or create new bills.',
+      error: errorMsg,
       isSubscriptionExpired: true,
+      isGracePeriod: Boolean(req.isGracePeriod),
+      isReadOnly: Boolean(req.isReadOnly),
+      subscriptionAccessState: req.subscriptionAccessState || 'EXPIRED',
+      graceEndDate: req.graceEndDate || null,
     });
   }
   next();

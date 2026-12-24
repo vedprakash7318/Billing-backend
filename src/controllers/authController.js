@@ -127,19 +127,33 @@ exports.clientAdminLogin = async (req, res) => {
           populate: { path: 'plan' },
         });
       }
-      const stillAutoPayActive = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
+      const { computeGraceEndDate } = require('../utils/istTime');
       const latestSub = tenant?.currentSubscription;
-      const isExpired =
-        !stillAutoPayActive &&
+      const stillPaidSub =
+        Boolean(latestSub) &&
+        latestSub.status !== 'TRIAL' &&
+        Number(latestSub?.plan?.price ?? tenant?.autoPayAmount ?? 0) > 0;
+      const stillAutoPayActive =
+        Boolean(tenant?.isAutoPayEnabled) &&
+        tenant?.autoPayStatus === 'ACTIVE' &&
+        Boolean(tenant?.razorpaySubscriptionId) &&
+        stillPaidSub;
+      const graceEnd =
+        tenant?.graceEndDate ||
+        latestSub?.graceEndDate ||
+        (latestSub?.endDate ? computeGraceEndDate(latestSub.endDate, latestSub?.plan?.durationType) : null);
+
+      const isPostGraceExpired =
+        !(stillAutoPayActive && latestSub?.status !== 'HALTED') &&
         (!latestSub ||
           latestSub.status === 'EXPIRED' ||
           tenant?.status === 'EXPIRED' ||
-          (latestSub.endDate && new Date(latestSub.endDate) < now));
+          (latestSub.endDate && new Date(latestSub.endDate) < now && (!graceEnd || now > new Date(graceEnd))));
 
-      if (isExpired) {
+      if (isPostGraceExpired) {
         return res.status(403).json({
           success: false,
-          error: 'Store subscription is expired. Only Store Admin can login to view details and renew the subscription.',
+          error: 'Store subscription and grace period have expired. Only Store Admin can login to view details and renew the subscription.',
           isSubscriptionExpired: true,
         });
       }

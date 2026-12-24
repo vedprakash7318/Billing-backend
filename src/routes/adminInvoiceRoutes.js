@@ -5,6 +5,7 @@ const { verifyToken, requireAdmin, attachTenant, requireActiveSubscription } = r
 
 router.use(verifyToken, requireAdmin, attachTenant);
 
+router.get('/export/csv', invoiceController.exportInvoicesCsv);
 router.get('/', invoiceController.getInvoices);
 router.get('/:id', invoiceController.getInvoiceById);
 router.post('/', requireActiveSubscription, invoiceController.createInvoice);

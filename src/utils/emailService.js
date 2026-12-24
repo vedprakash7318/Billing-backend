@@ -1,9 +1,12 @@
 const GlobalSetting = require('../models/GlobalSetting');
 const User = require('../models/User');
+const { formatISTDate, formatISTDateTime, IST_TIMEZONE } = require('./istTime');
 
 const DIGICODERS_EMAIL_API =
   process.env.DIGICODERS_EMAIL_API_URL || 'https://thedigicoders.com/Apis/V1/send_html_email';
 const DEFAULT_FROM_NAME = process.env.EMAIL_FROM_NAME || 'Billing App • DigiCoders';
+const BRAND_APP_NAME = process.env.APP_BRAND_NAME || 'Billing App';
+const DEFAULT_ADMIN_WEB_URL = (process.env.ADMIN_WEB_URL || 'https://adminbill.digicoders.in').replace(/\/$/, '');
 
 function escapeHtml(value) {
   return String(value || '')
@@ -14,12 +17,7 @@ function escapeHtml(value) {
 }
 
 function formatDateIN(dateValue) {
-  if (!dateValue) return 'N/A';
-  return new Date(dateValue).toLocaleDateString('en-IN', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  });
+  return formatISTDate(dateValue);
 }
 
 function formatINR(amount) {
@@ -32,9 +30,16 @@ function isValidEmail(email) {
 
 /**
  * Send HTML email via centralized DigiCoders HTML Email API.
- * Inner HTML without <!DOCTYPE>/<html> tags is automatically wrapped in render_digicoders_master_template().
+ * Supports optional Base64 PDF attachment (`attachmentBase64`, `attachmentName`).
  */
-async function sendHtmlEmail({ to, subject, htmlContent, fromName = DEFAULT_FROM_NAME }) {
+async function sendHtmlEmail({
+  to,
+  subject,
+  htmlContent,
+  fromName = DEFAULT_FROM_NAME,
+  attachmentBase64 = '',
+  attachmentName = '',
+}) {
   const cleanTo = String(to || '').trim();
   if (!isValidEmail(cleanTo)) {
     return { sent: false, reason: 'Invalid or missing recipient email address' };
@@ -43,17 +48,23 @@ async function sendHtmlEmail({ to, subject, htmlContent, fromName = DEFAULT_FROM
     return { sent: false, reason: 'Missing subject or htmlContent' };
   }
 
+  const payload = {
+    to: cleanTo,
+    subject: String(subject).trim(),
+    from_name: fromName,
+    html_content: htmlContent,
+  };
+  if (attachmentBase64 && attachmentName) {
+    payload.attachment_base64 = attachmentBase64;
+    payload.attachment_name = attachmentName;
+  }
+
   try {
     const response = await fetch(DIGICODERS_EMAIL_API, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        to: cleanTo,
-        subject: String(subject).trim(),
-        from_name: fromName,
-        html_content: htmlContent,
-      }),
-      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
     });
 
     const data = await response.json().catch(() => ({}));
@@ -72,9 +83,12 @@ async function sendHtmlEmail({ to, subject, htmlContent, fromName = DEFAULT_FROM
 
 async function resolveAppLinks() {
   const settings = await GlobalSetting.findOne().select('appDownloadUrl adminWebUrl').lean();
+  const adminWebUrl = (settings?.adminWebUrl || DEFAULT_ADMIN_WEB_URL).trim().replace(/\/$/, '');
   return {
     appDownloadUrl: (settings?.appDownloadUrl || process.env.APP_DOWNLOAD_URL || '').trim(),
-    adminWebUrl: (settings?.adminWebUrl || process.env.ADMIN_WEB_URL || '').trim(),
+    adminWebUrl,
+    manageUrl: `${adminWebUrl}/subscription`,
+    cancelUrl: `${adminWebUrl}/subscription#autopay`,
   };
 }
 
@@ -129,17 +143,27 @@ async function sendStoreActivationEmail({
   businessName,
   password,
   planName,
+  startDate = new Date(),
   endDate,
   amountPaid,
   paymentRef,
+  paymentModeLabel = 'One-Time Payment',
+  billingCycle = '',
+  invoiceNumber = '',
+  attachmentBase64 = '',
+  attachmentName = '',
   appDownloadUrl,
   adminWebUrl,
 }) {
-  const links = appDownloadUrl !== undefined || adminWebUrl !== undefined
-    ? { appDownloadUrl, adminWebUrl }
-    : await resolveAppLinks();
+  const resolved = await resolveAppLinks();
+  const links = {
+    appDownloadUrl: appDownloadUrl !== undefined ? appDownloadUrl : resolved.appDownloadUrl,
+    adminWebUrl: adminWebUrl !== undefined ? adminWebUrl : resolved.adminWebUrl,
+    manageUrl: resolved.manageUrl,
+  };
 
   const validTill = formatDateIN(endDate);
+  const startStr = formatDateIN(startDate);
   const safeBusiness = escapeHtml(businessName);
   const safeOwner = escapeHtml(ownerName || 'Store Owner');
   const safePlan = escapeHtml(planName);
@@ -150,22 +174,26 @@ async function sendStoreActivationEmail({
     : '';
 
   const webHtml = links.adminWebUrl
-    ? `<p style="margin:0 0 8px;font-size:13px;color:#334155;"><strong>Web Admin Portal:</strong> <a href="${escapeHtml(links.adminWebUrl)}" style="color:#0284c7;">${escapeHtml(links.adminWebUrl)}</a></p>`
+    ? `<p style="margin:0 0 8px;font-size:13px;color:#334155;"><strong>Web Admin Portal:</strong> <a href="${escapeHtml(links.adminWebUrl)}" style="color:#0284c7;">${escapeHtml(links.adminWebUrl)}</a> &nbsp;|&nbsp; <a href="${escapeHtml(links.manageUrl)}" style="color:#0284c7;">Manage / Cancel Subscription</a></p>`
     : '';
 
   const credsRows = [
-    { label: 'Store Name', value: businessName },
+    { label: 'Product & Store', value: `${BRAND_APP_NAME} — ${businessName}` },
     { label: 'Login Email', value: toEmail },
     ...(password ? [{ label: 'Password', value: password }] : []),
-    { label: 'Plan Active', value: `${planName} (Valid till ${validTill})` },
+    { label: 'Plan & Billing Cycle', value: `${planName}${billingCycle ? ` (${billingCycle})` : ''}` },
+    { label: 'Payment Mode', value: paymentModeLabel },
+    { label: 'Start Date', value: startStr },
+    { label: 'Next Billing / Valid Until', value: validTill },
+    ...(invoiceNumber ? [{ label: 'GST Invoice #', value: invoiceNumber }] : []),
     ...(paymentRef ? [{ label: 'Transaction Ref', value: paymentRef }] : []),
   ];
 
   const htmlContent = `
     <p style="margin:0 0 12px;font-size:15px;">Hello <strong>${safeOwner}</strong>,</p>
     <p style="margin:0 0 12px;font-size:14px;line-height:1.6;">
-      Congratulations! Aapka <strong>${safeBusiness}</strong> store <strong>Billing App</strong> par active ho gaya hai (${safePlan}).
-      ${Number(amountPaid) > 0 ? `<strong>${formatINR(amountPaid)}</strong> ka payment confirm ho chuka hai.` : 'Aapka plan/trial activate ho chuka hai.'}
+      Congratulations! Aapka <strong>${safeBusiness}</strong> store <strong>${BRAND_APP_NAME}</strong> par active ho gaya hai (${safePlan}).
+      ${Number(amountPaid) > 0 ? `<strong>${formatINR(amountPaid)}</strong> ka payment confirm ho chuka hai${invoiceNumber ? ` aur aapka GST Invoice (<strong>${escapeHtml(invoiceNumber)}</strong>) PDF attach kar diya gaya hai` : ''}.` : 'Aapka plan/trial activate ho chuka hai.'}
     </p>
     ${buildInfoBox(credsRows)}
     ${apkHtml}
@@ -175,8 +203,10 @@ async function sendStoreActivationEmail({
 
   return sendHtmlEmail({
     to: toEmail,
-    subject: `Billing App Activated: Login Credentials & App Link — ${businessName}`,
+    subject: `${BRAND_APP_NAME} Activated: Credentials & Plan Details — ${businessName}`,
     htmlContent,
+    attachmentBase64,
+    attachmentName,
   });
 }
 
@@ -224,19 +254,28 @@ async function sendSubscriptionEventEmail({
   eventTitle,
   summaryText,
   planName,
+  billingCycle = '',
   amountPaid,
+  startDate = null,
   endDate,
   paymentMethod,
   paymentRef,
+  invoiceNumber = '',
+  attachmentBase64 = '',
+  attachmentName = '',
   notifySuperAdmin = true,
 }) {
+  const links = await resolveAppLinks();
   const validTill = endDate ? formatDateIN(endDate) : null;
+  const startStr = startDate ? formatDateIN(startDate) : null;
   const rows = [
-    { label: 'Store Name', value: businessName },
-    { label: 'Plan / Pack', value: planName },
+    { label: 'Product & Store', value: `${BRAND_APP_NAME} — ${businessName}` },
+    { label: 'Plan / Pack', value: `${planName}${billingCycle ? ` (${billingCycle})` : ''}` },
     { label: 'Amount', value: Number(amountPaid) > 0 ? formatINR(amountPaid) : 'FREE / Included' },
-    ...(validTill ? [{ label: 'Valid Until', value: validTill }] : []),
+    ...(startStr ? [{ label: 'Start Date', value: startStr }] : []),
+    ...(validTill ? [{ label: 'Next Billing / Valid Until', value: validTill }] : []),
     ...(paymentMethod ? [{ label: 'Payment Mode', value: paymentMethod }] : []),
+    ...(invoiceNumber ? [{ label: 'GST Invoice #', value: invoiceNumber }] : []),
     ...(paymentRef ? [{ label: 'Transaction Ref', value: paymentRef }] : []),
   ];
 
@@ -244,6 +283,11 @@ async function sendSubscriptionEventEmail({
     <p style="margin:0 0 12px;font-size:15px;">Hello <strong>${escapeHtml(ownerName || businessName)}</strong>,</p>
     <p style="margin:0 0 12px;font-size:14px;line-height:1.6;">${escapeHtml(summaryText)}</p>
     ${buildInfoBox(rows)}
+    <p style="margin:14px 0 0;font-size:13px;">
+      <a href="${escapeHtml(links.manageUrl)}" style="display:inline-block;padding:10px 18px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Manage Subscription</a>
+      &nbsp;&nbsp;
+      <a href="${escapeHtml(links.cancelUrl)}" style="color:#dc2626;font-weight:600;text-decoration:none;">Cancel AutoPay</a>
+    </p>
   `;
 
   const tasks = [
@@ -251,6 +295,8 @@ async function sendSubscriptionEventEmail({
       to: toEmail,
       subject: `${eventTitle} — ${businessName}`,
       htmlContent,
+      attachmentBase64,
+      attachmentName,
     }),
   ];
 
@@ -315,7 +361,7 @@ async function sendAutoPayStatusEmail({
 }
 
 /**
- * 5. AutoPay 2-Day Pre-Debit Warning Email ("Account me balance rakhein")
+ * 5. AutoPay 24-Hour Pre-Debit Reminder Email (Separate from bank/Razorpay PDN)
  */
 async function sendAutoPayPreDebitReminderEmail({
   toEmail,
@@ -327,33 +373,215 @@ async function sendAutoPayPreDebitReminderEmail({
   method,
   mandateId,
 }) {
-  const debitDateStr = formatDateIN(debitDate);
+  const links = await resolveAppLinks();
+  const debitDateStr = formatISTDateTime(debitDate);
   const amountStr = formatINR(amount);
 
   const htmlContent = `
     <p style="margin:0 0 12px;font-size:15px;">Hello <strong>${escapeHtml(ownerName || businessName)}</strong>,</p>
     <p style="margin:0 0 12px;font-size:14px;line-height:1.6;">
-      Yeh ek advance reminder hai ki aapke <strong>${escapeHtml(businessName)}</strong> store ka <strong>${escapeHtml(planName)}</strong> plan <strong>${escapeHtml(debitDateStr)}</strong> ko renew hone wala hai.
+      Kal aapke <strong>${escapeHtml(BRAND_APP_NAME)}</strong> (${escapeHtml(businessName)}) ke <strong>${escapeHtml(planName)}</strong> plan ke liye UPI Autopay se <strong>${escapeHtml(amountStr)}</strong> deduct hone wale hain.
     </p>
     <p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#9a3412;background:#fff7ed;border:1px solid #fed7aa;padding:12px 14px;border-radius:8px;">
-      <strong>Important:</strong> Aapke UPI AutoPay mandate se lagbhag <strong>${escapeHtml(amountStr)}</strong> auto-debit hone wala hai. Kripya make sure karein ki aapke bank account / UPI wallet me kam se kam <strong>${escapeHtml(amountStr)}</strong> balance available rahe, taaki payment fail na ho aur aapki billing bina kisi rukawat ke chalti rahe.
+      <strong>Balance Check:</strong> Kripya ensure karein ki aapke bank account me kam se kam <strong>${escapeHtml(amountStr)}</strong> available rahe. Plan change ya cancel karne ke liye niche dashboard links use karein.
     </p>
     ${buildInfoBox([
-      { label: 'Store Name', value: businessName },
-      { label: 'Plan', value: planName },
-      { label: 'Estimated Debit Amount', value: amountStr },
-      { label: 'Scheduled Date', value: debitDateStr },
-      { label: 'Mandate Method', value: method || 'UPI AutoPay' },
+      { label: 'Billing App & Store', value: `${BRAND_APP_NAME} — ${businessName}` },
+      { label: 'Current Plan', value: planName },
+      { label: 'Renewal Amount', value: amountStr },
+      { label: 'Expected Deduction Date (IST)', value: debitDateStr },
+      { label: 'Payment Mode', value: method || 'UPI AutoPay' },
       ...(mandateId ? [{ label: 'Mandate Ref', value: mandateId }] : []),
     ])}
-    <p style="margin:12px 0 0;font-size:12px;color:#64748b;">Agar aap auto-renewal nahi chahte hain, to Billing App ke <strong>Subscription Plans &rarr; Cancel AutoPay</strong> par jaakar cancel kar sakte hain.</p>
+    <p style="margin:14px 0 0;font-size:13px;">
+      <a href="${escapeHtml(links.manageUrl)}" style="display:inline-block;padding:10px 18px;background:#0284c7;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Manage Subscription</a>
+      &nbsp;&nbsp;
+      <a href="${escapeHtml(links.cancelUrl)}" style="color:#dc2626;font-weight:600;text-decoration:none;">Cancel Subscription</a>
+    </p>
   `;
 
   return sendHtmlEmail({
     to: toEmail,
-    subject: `Reminder: ${amountStr} AutoPay Debit in 2 Days — ${businessName}`,
+    subject: `24-Hr AutoPay Reminder: ${amountStr} Renewal Tomorrow — ${businessName}`,
     htmlContent,
   });
+}
+
+/**
+ * 5B. One-Time Payment Stage Reminder & Grace Emails (IST)
+ * Stages: T_MINUS_7 | T_MINUS_3 | T_MINUS_1 | EXPIRY_DAY | GRACE_ACTIVE | GRACE_END
+ */
+async function sendOneTimeRenewalReminderEmail({
+  toEmail,
+  ownerName,
+  businessName,
+  planName,
+  amount,
+  endDate,
+  graceEndDate,
+  stage,
+}) {
+  const links = await resolveAppLinks();
+  const endStr = formatISTDate(endDate);
+  const graceStr = graceEndDate ? formatISTDate(graceEndDate) : null;
+  const amountStr = formatINR(amount);
+
+  let subject = `Subscription Update — ${businessName}`;
+  let bannerColor = '#fffbeb';
+  let bannerBorder = '#fde68a';
+  let textColor = '#92400e';
+  let bodyText = '';
+
+  switch (stage) {
+    case 'T_MINUS_7':
+      subject = `Renewal Reminder (7 Days Left): ${planName} — ${businessName}`;
+      bodyText = `Aapka ${BRAND_APP_NAME} plan "${planName}" 7 din me (${endStr} ko) expire hone wala hai. Samay par renew karein taaki bache hue din naye plan me stack ho jayein.`;
+      break;
+    case 'T_MINUS_3':
+      subject = `3 Days Left + Enable UPI AutoPay Suggestion — ${businessName}`;
+      bodyText = `Sirf 3 din bache hain! Aapka "${planName}" plan ${endStr} ko expire hoga. Har mahine manual payment ki tension khatam karne ke liye renew ke baad UPI AutoPay zaroor enable karein.`;
+      break;
+    case 'T_MINUS_1':
+      subject = `Urgent: 1 Day Left Before Expiry (${endStr}) — ${businessName}`;
+      bannerColor = '#fef2f2';
+      bannerBorder = '#fecaca';
+      textColor = '#991b1b';
+      bodyText = `Kal aapka ${BRAND_APP_NAME} plan (${planName}) expire hone wala hai (${endStr}). Billing pause aur read-only restriction se bachne ke liye aaj hi renew karein.`;
+      break;
+    case 'EXPIRY_DAY':
+      subject = `Plan Expired Today — Grace Period Started — ${businessName}`;
+      bannerColor = '#fef2f2';
+      bannerBorder = '#fecaca';
+      textColor = '#991b1b';
+      bodyText = `Aapka "${planName}" plan aaj (${endStr}) expire ho gaya hai aur aapka Grace Period (${graceStr || 'limited'} tak) shuru ho gaya hai. Grace period me purana data view/export ho sakega, par naye bills blocked rahenge.`;
+      break;
+    case 'GRACE_ACTIVE':
+      subject = `Grace Period Notice: Read-Only Mode Active — ${businessName}`;
+      bannerColor = '#fff7ed';
+      bannerBorder = '#fed7aa';
+      textColor = '#9a3412';
+      bodyText = `Aapka store abhi Grace Period (Read-Only Mode) me hai. Aap purane bills dekh aur export kar sakte hain, lekin naye bills banane ke liye ${graceStr || 'jald'} se pehle renew karein.`;
+      break;
+    case 'GRACE_END':
+    default:
+      subject = `Grace Period Ended: Renew Now to Restore Access — ${businessName}`;
+      bannerColor = '#fef2f2';
+      bannerBorder = '#fecaca';
+      textColor = '#991b1b';
+      bodyText = `Aapka Grace Period khatam ho gaya hai aur billing pause ho chuki hai. Aapka saara data safe (minimum 90 days retention) hai — wapas POS shuru karne ke liye turant Renew Now ya Enable UPI Autopay karein.`;
+      break;
+  }
+
+  const htmlContent = `
+    <p style="margin:0 0 12px;font-size:15px;">Hello <strong>${escapeHtml(ownerName || businessName)}</strong>,</p>
+    <p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:${textColor};background:${bannerColor};border:1px solid ${bannerBorder};padding:12px 14px;border-radius:8px;">
+      ${escapeHtml(bodyText)}
+    </p>
+    ${buildInfoBox([
+      { label: 'Billing App & Store', value: `${BRAND_APP_NAME} — ${businessName}` },
+      { label: 'Plan Name', value: planName },
+      ...(Number(amount) > 0 ? [{ label: 'Renewal Amount', value: amountStr }] : []),
+      { label: 'Cycle End Date (IST)', value: endStr },
+      ...(graceStr ? [{ label: 'Grace Period End Date', value: graceStr }] : []),
+    ])}
+    <p style="margin:14px 0 0;font-size:13px;">
+      <a href="${escapeHtml(links.manageUrl)}" style="display:inline-block;padding:10px 18px;background:#059669;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Renew Now / Enable UPI AutoPay</a>
+    </p>
+  `;
+
+  const [storeRes] = await Promise.all([
+    sendHtmlEmail({ to: toEmail, subject, htmlContent }),
+    ...(stage === 'EXPIRY_DAY' || stage === 'GRACE_END'
+      ? [
+          notifyAllSuperAdmins({
+            subject: `[${stage}] Store ${stage === 'GRACE_END' ? 'Grace Ended' : 'Expired'}: ${businessName}`,
+            htmlContent: `
+              <p style="margin:0 0 12px;font-size:14px;">Store lifecycle update (${escapeHtml(stage)}):</p>
+              ${buildInfoBox([
+                { label: 'Store Name', value: businessName },
+                { label: 'Admin Email', value: toEmail },
+                { label: 'Plan', value: planName },
+                { label: 'End Date', value: endStr },
+              ])}
+            `,
+          }),
+        ]
+      : []),
+  ]);
+  return storeRes;
+}
+
+/**
+ * 5C. Subscription Lifecycle Alerts (Cancel at cycle end, Revoke from UPI app, Pending Grace, Halted Read-Only, Pause/Resume)
+ */
+async function sendSubscriptionLifecycleEmail({
+  toEmail,
+  ownerName,
+  businessName,
+  type,
+  eventType = '',
+  planName = '',
+  endDate = null,
+  graceEndDate = null,
+  mandateId = '',
+  reason = '',
+  paymentUrl = '',
+}) {
+  const effectiveType = eventType || type;
+  const links = await resolveAppLinks();
+  const endStr = endDate ? formatISTDate(endDate) : 'current cycle end';
+  const graceStr = graceEndDate ? formatISTDate(graceEndDate) : null;
+
+  let subject = `Subscription Update — ${businessName}`;
+  let message = '';
+
+  switch (effectiveType) {
+    case 'CANCELLED_AT_CYCLE_END':
+      subject = `Auto-Renewal Cancelled (Access Active Till ${endStr}) — ${businessName}`;
+      message = `Aapka auto-renewal cancel ho gaya hai. Aap ${endStr} tak ${BRAND_APP_NAME} poori tarah use kar sakte hain, iske baad koi paisa nahi katega.`;
+      break;
+    case 'MANDATE_REVOKED':
+      subject = `Alert: UPI AutoPay Mandate Revoked — ${businessName}`;
+      message = `Aapka UPI Autopay mandate UPI app se remove/revoke ho gaya hai. Aapka already paid access ${endStr} tak chalta rahega. Service band na ho iske liye ${endStr} se pehle naya mandate set karein ya manually pay karein.`;
+      break;
+    case 'PENDING_RETRY':
+      subject = `Payment Retry & Grace Period Notice — ${businessName}`;
+      message = `Aapke renewal payment me dikkat aayi hai aur Razorpay retry chal raha hai. Grace Period active hai${graceStr ? ` (${graceStr} tak)` : ''} — service band hone se bachane ke liye payment method check karein ya manually pay karein.`;
+      break;
+    case 'HALTED':
+      subject = `Urgent: Account in Read-Only Mode (Retries Failed) — ${businessName}`;
+      message = `Sabhi payment retries fail ho chuke hain, isliye account temporarily Read-Only mode me hai (existing bills view aur export ho sakte hain). Nayi billing wapas chalu karne ke liye manual payment karein.`;
+      break;
+    case 'PAUSED':
+      subject = `UPI AutoPay Paused — ${businessName}`;
+      message = `Aapke UPI app par AutoPay mandate pause hua hai. Jab tak mandate resume nahi hota, automatic debit nahi hoga.`;
+      break;
+    case 'RESUMED':
+      subject = `UPI AutoPay Resumed — ${businessName}`;
+      message = `Aapka UPI AutoPay mandate wapas resume/active ho gaya hai. Scheduled billing bina rukawat chalegi.`;
+      break;
+    default:
+      message = reason || 'Subscription status updated.';
+  }
+
+  const htmlContent = `
+    <p style="margin:0 0 12px;font-size:15px;">Hello <strong>${escapeHtml(ownerName || businessName)}</strong>,</p>
+    <p style="margin:0 0 12px;font-size:14px;line-height:1.6;">${escapeHtml(message)}</p>
+    ${buildInfoBox([
+      { label: 'Billing App & Store', value: `${BRAND_APP_NAME} — ${businessName}` },
+      ...(planName ? [{ label: 'Plan Name', value: planName }] : []),
+      ...(endDate ? [{ label: 'Paid Access Valid Until (IST)', value: endStr }] : []),
+      ...(graceStr ? [{ label: 'Grace Period Till', value: graceStr }] : []),
+      ...(mandateId ? [{ label: 'Mandate / Sub Ref', value: mandateId }] : []),
+      ...(reason ? [{ label: 'Details', value: reason }] : []),
+    ])}
+    <p style="margin:14px 0 0;font-size:13px;">
+      ${paymentUrl ? `<a href="${escapeHtml(paymentUrl)}" style="display:inline-block;padding:10px 18px;margin-right:8px;background:#dc2626;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Complete Failed AutoPay Payment</a>` : ''}
+      <a href="${escapeHtml(links.manageUrl)}" style="display:inline-block;padding:10px 18px;background:#4f46e5;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:700;">Open Subscription &amp; Pay / Re-Enable AutoPay</a>
+    </p>
+  `;
+
+  return sendHtmlEmail({ to: toEmail, subject, htmlContent });
 }
 
 /**
@@ -494,6 +722,8 @@ module.exports = {
   sendSubscriptionEventEmail,
   sendAutoPayStatusEmail,
   sendAutoPayPreDebitReminderEmail,
+  sendOneTimeRenewalReminderEmail,
+  sendSubscriptionLifecycleEmail,
   sendExpiryNotificationEmail,
   sendTicketCreatedEmails,
   sendTicketResolvedEmails,

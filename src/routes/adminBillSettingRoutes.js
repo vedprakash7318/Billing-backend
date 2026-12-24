@@ -4,7 +4,7 @@ const fs = require('fs');
 const multer = require('multer');
 const router = express.Router();
 const billSettingController = require('../controllers/billSettingController');
-const { verifyToken, requireStoreOwner, attachTenant } = require('../middleware/auth');
+const { verifyToken, requireStoreOwner, attachTenant, requireActiveSubscription } = require('../middleware/auth');
 
 const signaturesDir = path.join(__dirname, '../../uploads/signatures');
 fs.mkdirSync(signaturesDir, { recursive: true });
@@ -54,8 +54,8 @@ const handleSignatureUpload = (req, res, next) => {
 router.use(verifyToken, requireStoreOwner, attachTenant);
 
 router.get('/', billSettingController.getBillSettings);
-router.put('/', billSettingController.updateBillSettings);
-router.post('/signature', handleSignatureUpload, billSettingController.uploadSignature);
-router.delete('/signature', billSettingController.deleteSignature);
+router.put('/', requireActiveSubscription, billSettingController.updateBillSettings);
+router.post('/signature', requireActiveSubscription, handleSignatureUpload, billSettingController.uploadSignature);
+router.delete('/signature', requireActiveSubscription, billSettingController.deleteSignature);
 
 module.exports = router;

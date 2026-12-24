@@ -6,6 +6,7 @@ const BillSetting = require('../models/BillSetting');
 const PaymentMode = require('../models/PaymentMode');
 const AuditLog = require('../models/AuditLog');
 const { calculateSubscriptionDates } = require('./duration');
+const { computeGraceEndDate, computeRetentionDate } = require('./istTime');
 
 /**
  * Provision a new Store Tenant, Store Admin User, Subscription, default BillSetting & PaymentModes.
@@ -29,6 +30,7 @@ async function provisionStoreAndSubscription({
   paymentMethod = 'MANUAL',
   amountPaid,
   transactionRef = '',
+  razorpayOrderId = '',
   notes = '',
   performedBy = 'system',
 }) {
@@ -88,6 +90,8 @@ async function provisionStoreAndSubscription({
       pincode: pincode ? pincode.trim() : null,
       gstin: gstin ? gstin.trim().toUpperCase() : null,
       status: initialStatus,
+      graceEndDate: computeGraceEndDate(dates.endDate),
+      dataRetentionUntil: computeRetentionDate(dates.endDate),
       smsPlanBalance: initialSmsQuota,
       smsBoosterBalance: 0,
       smsBalance: initialSmsQuota,
@@ -105,14 +109,22 @@ async function provisionStoreAndSubscription({
 
     createdSub = await Subscription.create({
       tenant: createdTenant._id,
+      user: createdUser._id,
+      productType: 'BILLING',
       plan: plan._id,
       startDate: dates.startDate,
       endDate: dates.endDate,
+      graceEndDate: computeGraceEndDate(dates.endDate),
+      dataRetentionUntil: computeRetentionDate(dates.endDate),
       status: initialStatus,
       paymentStatus: isFreePlan ? 'FREE' : paymentStatus,
+      paymentMode: isFreePlan ? 'FREE' : paymentMethod === 'RAZORPAY' ? 'ONE_TIME' : 'MANUAL',
       amountPaid: resolvedAmount,
       planDays: dates.durationDays,
       paymentMethod: paymentMethod || (isFreePlan ? 'FREE' : 'MANUAL'),
+      razorpayOrderId: razorpayOrderId || '',
+      autoRenew: false,
+      autopayStatus: 'INACTIVE',
       transactionRef: transactionRef || undefined,
       notes: notes ? notes.trim() : `Subscribed to ${plan.name}`,
     });
