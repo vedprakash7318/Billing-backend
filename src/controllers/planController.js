@@ -144,8 +144,12 @@ exports.createPlan = async (req, res) => {
       slug: finalSlug,
       description: description ? description.trim() : '',
       planType,
-      durationType,
+      durationType: req.body.durationType || durationType,
       durationValue: Math.max(1, Number(durationValue) || 1),
+      autoPayRenewalDurationType: req.body.autoPayRenewalDurationType || null,
+      autoPayRenewalDurationValue: req.body.autoPayRenewalDurationValue
+        ? Math.max(1, Number(req.body.autoPayRenewalDurationValue) || 1)
+        : null,
       graceDays: Math.max(0, Number(graceDays) || 0),
       price: planType === 'FREE_TRIAL' || planType === 'FREE' ? 0 : Math.max(0, Number(price) || 0),
       currency: currency || 'INR',

@@ -16,6 +16,13 @@ const planSchema = new mongoose.Schema(
       default: 'MONTHLY',
     },
     durationValue: { type: Number, default: 1 }, // e.g. 7 for daily, 1 for month, 45 for custom days
+    // Optional: if AutoPay debit should activate a longer recurring term (e.g. 1-Day intro -> Monthly 30 Days on 1st debit)
+    autoPayRenewalDurationType: {
+      type: String,
+      enum: ['MINUTES', 'DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY', 'CUSTOM_DAYS', 'LIFETIME', null],
+      default: null,
+    },
+    autoPayRenewalDurationValue: { type: Number, default: null },
     graceDays: { type: Number, default: 0, min: 0 }, // 0 = no grace period unless explicitly configured
     price: { type: Number, default: 0 },
     currency: { type: String, default: 'INR' },

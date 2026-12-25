@@ -34,9 +34,11 @@ function calculateStackedDatesForTenant(existingSub, plan) {
     }
   }
 
+  const effectiveDurationType = plan.autoPayRenewalDurationType || plan.durationType;
+  const effectiveDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
   const { endDate, durationDays } = calculateSubscriptionDates(
-    plan.durationType,
-    plan.durationValue,
+    effectiveDurationType,
+    effectiveDurationValue,
     baseDate
   );
 
@@ -161,7 +163,10 @@ async function finalizeInvoiceAndConfirmationEmail({
       eventTitle,
       summaryText,
       planName: plan?.name || paymentRecord.planName || 'Subscription Plan',
-      billingCycle: formatDurationLabel(plan?.durationType, plan?.durationValue),
+      billingCycle: formatDurationLabel(
+        plan?.autoPayRenewalDurationType || plan?.durationType,
+        plan?.autoPayRenewalDurationValue || plan?.durationValue
+      ),
       amountPaid: paymentRecord.amount,
       startDate: subscription?.startDate,
       endDate: subscription?.endDate,
@@ -407,9 +412,11 @@ async function processAutoPayRenewal({
     if (curEnd > now) baseDate = curEnd;
   }
 
+  const effectiveDurationType = plan.autoPayRenewalDurationType || plan.durationType;
+  const effectiveDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
   const { endDate, durationDays } = calculateSubscriptionDates(
-    plan.durationType,
-    plan.durationValue,
+    effectiveDurationType,
+    effectiveDurationValue,
     baseDate
   );
 
@@ -460,6 +467,7 @@ async function processAutoPayRenewal({
   tenant.autoPayPlan = plan._id;
   tenant.autoPayPlanName = plan.name;
   tenant.autoPayAmount = plan.price;
+  tenant.autoPayCycle = formatDurationLabel(effectiveDurationType, effectiveDurationValue);
 
   await tenant.save();
 
@@ -476,12 +484,12 @@ async function processAutoPayRenewal({
     amount: paidAmount,
     paymentMethod: tenant.autoPayMethod || 'UPI AutoPay',
     planName: plan.name,
-    cycleLabel: tenant.autoPayCycle || formatDurationLabel(plan.durationType, plan.durationValue),
+    cycleLabel: tenant.autoPayCycle || formatDurationLabel(effectiveDurationType, effectiveDurationValue),
     razorpayPaymentId: paymentId,
     razorpayOrderId: orderId,
     razorpaySubscriptionId: subId || tenant.razorpaySubscriptionId || '',
     verifiedVia: source,
-    notes: `AutoPay Recurring Debit (${plan.name} • ₹${paidAmount})`,
+    notes: `AutoPay Recurring Debit (${plan.name} • ₹${paidAmount} / ${formatDurationLabel(effectiveDurationType, effectiveDurationValue)})`,
   });
 
   await applyPlanQuota(tenant._id, plan);

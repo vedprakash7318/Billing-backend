@@ -121,7 +121,7 @@ function mapRazorpayPeriod(durationType, durationValue = 1) {
       // Use standard weekly period (universally supported by all NPCI UPI AutoPay PSP apps & banks)
       return { period: 'weekly', interval: 1 };
     case 'DAILY':
-      return val >= 7 ? { period: 'daily', interval: val } : null;
+      return val >= 7 ? { period: 'daily', interval: val } : val >= 2 ? { period: 'weekly', interval: 1 } : null;
     case 'WEEKLY':
       return { period: 'weekly', interval: val };
     case 'MONTHLY':
@@ -131,7 +131,7 @@ function mapRazorpayPeriod(durationType, durationValue = 1) {
     case 'CUSTOM_DAYS':
       if (val % 30 === 0) return { period: 'monthly', interval: val / 30 };
       if (val % 7 === 0) return { period: 'weekly', interval: val / 7 };
-      return val >= 7 ? { period: 'daily', interval: val } : null;
+      return val >= 7 ? { period: 'daily', interval: val } : val >= 2 ? { period: 'weekly', interval: 1 } : null;
     default:
       return { period: 'monthly', interval: 1 };
   }
@@ -196,16 +196,22 @@ function evaluateAutoPayEligibility(tenant) {
     };
   }
 
+  const billingDurationType = plan.autoPayRenewalDurationType || plan.durationType;
+  const billingDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
+
   return {
     canSetup: true,
     planId: plan._id,
     planName: plan.name,
     amount: Number(plan.price),
-    durationType: plan.durationType,
-    durationValue: plan.durationValue || 1,
-    cycleLabel: formatCycleLabel(plan.durationType, plan.durationValue),
+    durationType: billingDurationType,
+    durationValue: billingDurationValue,
+    initialDurationType: plan.durationType,
+    initialDurationValue: plan.durationValue || 1,
+    isIntroAutoPayPlan: Boolean(plan.autoPayRenewalDurationType),
+    cycleLabel: formatCycleLabel(billingDurationType, billingDurationValue),
     nextDebitDate: sub.endDate,
-    razorpayPeriod: mapRazorpayPeriod(plan.durationType, plan.durationValue),
+    razorpayPeriod: mapRazorpayPeriod(billingDurationType, billingDurationValue),
   };
 }
 
@@ -479,6 +485,7 @@ exports.getSubscriptionOverview = async (req, res) => {
         targetPlanName: autoPayCheck.planName || null,
         targetAmount: autoPayCheck.amount || 0,
         targetCycle: autoPayCheck.cycleLabel || '',
+        isIntroAutoPayPlan: Boolean(sub?.plan?.autoPayRenewalDurationType || autoPayCheck.isIntroAutoPayPlan),
         nextDebitDate: tenant?.autoPayNextDebitAt || autoPayCheck.nextDebitDate || null,
         razorpayStatus: tenant?.autoPayRazorpayStatus || '',
       },
@@ -1169,16 +1176,20 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           tenantId,
         });
 
-        // Schedule auto-debit slightly BEFORE expiry for multi-day plans so Razorpay PDN + charge settle before expiration
-        const minStartUnix = Math.floor(Date.now() / 1000) + 180;
+        // RBI/NPCI requires >= 24h Pre-Debit Notification before Cycle 1 charge on Live UPI AutoPay.
+        // For multi-day intro/1-day plans, ensure start_at >= 25.5h (~1 day) from setup so PDN clears reliably;
+        // for >3d plans, schedule 24h before expiry.
+        const nowSec = Math.floor(Date.now() / 1000);
         const expiryUnix = Math.floor(new Date(currentSub.endDate).getTime() / 1000);
+        const remainingSec = expiryUnix - nowSec;
         const leadSeconds =
-          expiryUnix - Math.floor(Date.now() / 1000) > 3 * 86400
+          remainingSec > 3 * 86400
             ? 86400
-            : expiryUnix - Math.floor(Date.now() / 1000) > 2 * 86400
+            : remainingSec > 2 * 86400
               ? 43200
               : 0;
-        const startAt = Math.max(minStartUnix, expiryUnix - leadSeconds);
+        const minPdnLeadSec = check.durationType !== 'MINUTES' ? 25 * 3600 + 1800 : 180;
+        const startAt = Math.max(nowSec + minPdnLeadSec, expiryUnix - leadSeconds);
 
         const rzpSub = await razorpay.subscriptions.create({
           plan_id: rzpPlan.id,
@@ -1218,7 +1229,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           authAmount: 1,
           displayAmount: check.amount,
           cycleLabel: check.cycleLabel,
-          nextDebitDate: currentSub.endDate,
+          nextDebitDate: new Date(startAt * 1000),
           currency: plan.currency || 'INR',
           keyId,
           store: {
