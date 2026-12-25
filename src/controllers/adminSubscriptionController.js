@@ -198,6 +198,12 @@ function evaluateAutoPayEligibility(tenant) {
 
   const billingDurationType = plan.autoPayRenewalDurationType || plan.durationType;
   const billingDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
+  const minDebitMs =
+    Date.now() + (billingDurationType !== 'MINUTES' ? (25 * 3600 + 1800) * 1000 : 180 * 1000);
+  const previewNextDebit =
+    sub.endDate && new Date(sub.endDate).getTime() - Date.now() > 3 * 86400 * 1000
+      ? sub.endDate
+      : new Date(Math.max(minDebitMs, sub.endDate ? new Date(sub.endDate).getTime() : 0));
 
   return {
     canSetup: true,
@@ -210,7 +216,7 @@ function evaluateAutoPayEligibility(tenant) {
     initialDurationValue: plan.durationValue || 1,
     isIntroAutoPayPlan: Boolean(plan.autoPayRenewalDurationType),
     cycleLabel: formatCycleLabel(billingDurationType, billingDurationValue),
-    nextDebitDate: sub.endDate,
+    nextDebitDate: previewNextDebit,
     razorpayPeriod: mapRazorpayPeriod(billingDurationType, billingDurationValue),
   };
 }

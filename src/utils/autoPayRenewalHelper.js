@@ -34,11 +34,9 @@ function calculateStackedDatesForTenant(existingSub, plan) {
     }
   }
 
-  const effectiveDurationType = plan.autoPayRenewalDurationType || plan.durationType;
-  const effectiveDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
   const { endDate, durationDays } = calculateSubscriptionDates(
-    effectiveDurationType,
-    effectiveDurationValue,
+    plan.durationType,
+    plan.durationValue,
     baseDate
   );
 
@@ -163,10 +161,13 @@ async function finalizeInvoiceAndConfirmationEmail({
       eventTitle,
       summaryText,
       planName: plan?.name || paymentRecord.planName || 'Subscription Plan',
-      billingCycle: formatDurationLabel(
-        plan?.autoPayRenewalDurationType || plan?.durationType,
-        plan?.autoPayRenewalDurationValue || plan?.durationValue
-      ),
+      billingCycle:
+        paymentRecord.type === 'AUTOPAY_RENEWAL'
+          ? formatDurationLabel(
+              plan?.autoPayRenewalDurationType || plan?.durationType,
+              plan?.autoPayRenewalDurationValue || plan?.durationValue
+            )
+          : formatDurationLabel(plan?.durationType, plan?.durationValue),
       amountPaid: paymentRecord.amount,
       startDate: subscription?.startDate,
       endDate: subscription?.endDate,
