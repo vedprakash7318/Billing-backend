@@ -11,7 +11,12 @@ const { sendSubscriptionEventEmail, sendSubscriptionLifecycleEmail } = require('
 const { recordPaymentEvent } = require('./paymentRecorder');
 const { getRazorpayClientAndCreds } = require('./razorpayHelper');
 const { ensureGstInvoiceForPayment } = require('./gstInvoicePdf');
-const { computeGraceEndDate, computeRetentionDate, formatISTDate } = require('./istTime');
+const {
+  computeGraceEndDate,
+  computeRetentionDate,
+  formatISTDate,
+  hasValidAutoPayProtection,
+} = require('./istTime');
 
 function calculateStackedDatesForTenant(existingSub, plan) {
   const now = new Date();
@@ -556,6 +561,10 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       razorpay.invoices.all({ subscription_id: tenant.razorpaySubscriptionId, count: 10 }),
     ]);
 
+    const nextDebitUnix = rzpSub?.charge_at || rzpSub?.current_end || rzpSub?.start_at || null;
+    const nextDebitAt = nextDebitUnix ? new Date(Number(nextDebitUnix) * 1000) : null;
+    const rzpSubStatus = rzpSub?.status || '';
+
     let renewedAny = false;
     const items = (invList?.items || []).slice().sort((a, b) => (a.issued_at || 0) - (b.issued_at || 0));
 
@@ -624,6 +633,8 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
           $set: {
             isAutoPayEnabled: rzpSub.status === 'pending' ? true : false,
             autoPayStatus: nextStatus,
+            autoPayRazorpayStatus: rzpSubStatus,
+            ...(nextDebitAt ? { autoPayNextDebitAt: nextDebitAt } : {}),
             autoPayFailureReason: failureDetail,
             autoPayPaymentUrl: rzpSub.short_url || '',
             ...(rzpSub.status === 'halted'
@@ -707,22 +718,35 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       await cache.del(`sub_overview_${tenant._id}`);
       await cache.del(`stats_${tenant._id}`);
       await invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner);
-    } else if (!renewedAny && rzpSub && rzpSub.status === 'active') {
-      // Clear stale failure banners if mandate recovered on Razorpay
-      if (tenant.autoPayStatus === 'PAYMENT_FAILED' || tenant.autoPayPaymentUrl) {
-        await Tenant.updateOne(
-          { _id: tenant._id },
-          { $set: { autoPayStatus: 'ACTIVE', autoPayFailureReason: null, autoPayPaymentUrl: '' } }
-        );
-        await cache.del(`sub_overview_${tenant._id}`);
-        await invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner);
+    } else if (!renewedAny && rzpSub && ['active', 'authenticated', 'created'].includes(rzpSub.status)) {
+      const subObj = tenant.currentSubscription;
+      const withinProtection = hasValidAutoPayProtection(tenant, subObj, new Date());
+      const subEnded = Boolean(subObj?.endDate && new Date(subObj.endDate) <= new Date());
+      const scheduleUpdate = {
+        autoPayRazorpayStatus: rzpSubStatus,
+        ...(nextDebitAt ? { autoPayNextDebitAt: nextDebitAt } : {}),
+        ...(rzpSub.status === 'active' ? { autoPayFailureReason: null, autoPayPaymentUrl: '' } : {}),
+      };
+      if (rzpSub.status === 'active' && tenant.autoPayStatus === 'PAYMENT_FAILED') {
+        scheduleUpdate.autoPayStatus = 'ACTIVE';
       }
+      if (subEnded && !withinProtection && tenant.status === 'ACTIVE') {
+        scheduleUpdate.status = 'EXPIRED';
+        if (subObj?._id) {
+          await Subscription.updateOne({ _id: subObj._id }, { $set: { status: 'EXPIRED' } }).catch(() => {});
+        }
+      }
+      await Tenant.updateOne({ _id: tenant._id }, { $set: scheduleUpdate });
+      await cache.del(`sub_overview_${tenant._id}`);
+      await cache.del(`stats_${tenant._id}`);
+      await invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner);
     }
 
     return {
       synced: true,
       renewedAny,
       rzpSubStatus: rzpSub?.status || null,
+      nextDebitAt,
       shortUrl: rzpSub?.short_url || '',
     };
   } catch (err) {

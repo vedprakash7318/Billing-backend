@@ -12,6 +12,7 @@ const {
   getISTCalendarDaysRemaining,
   computeGraceEndDate,
   computeRetentionDate,
+  hasValidAutoPayProtection,
 } = require('./istTime');
 
 const AUTOPAY_PRE_DEBIT_WINDOW_MS = 26 * 60 * 60 * 1000;
@@ -240,11 +241,11 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
             : sub.plan?.durationType !== 'MINUTES'
               ? now.getTime() - endDate.getTime() <= 2 * DAY_MS
               : now <= endDate);
-        const stillAutoPayActive =
-          Boolean(freshFlags?.isAutoPayEnabled) &&
-          freshFlags?.autoPayStatus === 'ACTIVE' &&
-          Boolean(tenant.razorpaySubscriptionId) &&
-          freshSub?.status !== 'HALTED';
+        const stillAutoPayActive = hasValidAutoPayProtection(
+          { ...tenant, ...(freshFlags || {}), currentSubscription: { ...sub, ...(freshSub || {}) } },
+          { ...sub, ...(freshSub || {}) },
+          now
+        );
 
         if (stillAutoPayActive || inPendingRetryWindow) {
           // Repair accidentally marked expired/grace states while AutoPay is active or within Razorpay pending-retry window

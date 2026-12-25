@@ -2,6 +2,30 @@ const IST_TIMEZONE = 'Asia/Kolkata';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GRACE_PERIOD_DAYS = Math.max(0, Number(process.env.GRACE_PERIOD_DAYS) || 0);
 const DATA_RETENTION_DAYS = Math.max(90, Number(process.env.DATA_RETENTION_DAYS) || 90);
+const AUTOPAY_MULTI_DAY_BUFFER_MS = 48 * 60 * 60 * 1000;
+const AUTOPAY_MINUTES_BUFFER_MS = 5 * 60 * 1000;
+
+function getAutoPayBufferMs(durationType) {
+  return durationType === 'MINUTES' ? AUTOPAY_MINUTES_BUFFER_MS : AUTOPAY_MULTI_DAY_BUFFER_MS;
+}
+
+function hasValidAutoPayProtection(tenant, sub, now = new Date()) {
+  if (!tenant || !sub) return false;
+  const isPaidNonTrial =
+    sub.status !== 'TRIAL' &&
+    sub.paymentStatus !== 'FREE' &&
+    Number(sub.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
+  const mandateActive =
+    Boolean(tenant.isAutoPayEnabled) &&
+    tenant.autoPayStatus === 'ACTIVE' &&
+    Boolean(tenant.razorpaySubscriptionId) &&
+    isPaidNonTrial &&
+    sub.status !== 'HALTED';
+  if (!mandateActive) return false;
+  if (!sub.endDate) return true;
+  const endMs = new Date(sub.endDate).getTime();
+  return now.getTime() <= endMs + getAutoPayBufferMs(sub.plan?.durationType);
+}
 
 function getISTParts(dateInput = new Date()) {
   const date = dateInput instanceof Date ? dateInput : new Date(dateInput);
@@ -89,6 +113,10 @@ module.exports = {
   DAY_MS,
   GRACE_PERIOD_DAYS,
   DATA_RETENTION_DAYS,
+  AUTOPAY_MULTI_DAY_BUFFER_MS,
+  AUTOPAY_MINUTES_BUFFER_MS,
+  getAutoPayBufferMs,
+  hasValidAutoPayProtection,
   getISTParts,
   getISTCalendarDaysRemaining,
   formatISTDate,

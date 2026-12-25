@@ -16,11 +16,12 @@ const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
 const { reconcileTenantAllRazorpayPayments, reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
 const { runSubscriptionAndAutoPayCheck } = require('../utils/notificationScheduler');
-const { computeGraceEndDate, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
+const { computeGraceEndDate, hasValidAutoPayProtection, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
 
 function attachGraceMetadata(t) {
   const sub = t?.currentSubscription;
   const now = new Date();
+  const isAutoPayProtected = hasValidAutoPayProtection(t, sub, now);
   const end = sub?.endDate ? new Date(sub.endDate) : null;
   const configuredGraceDays = Math.max(0, Number(sub?.graceDays ?? sub?.plan?.graceDays ?? 0));
   if (configuredGraceDays <= 0 && sub?.status !== 'HALTED') {
@@ -29,6 +30,7 @@ function attachGraceMetadata(t) {
       graceDaysTotal: 0,
       graceDaysRemaining: 0,
       isInGraceWindow: false,
+      isAutoPayProtected,
     };
   }
   const graceEnd = t?.graceEndDate
@@ -56,13 +58,14 @@ function attachGraceMetadata(t) {
       now > end &&
       now <= graceEnd &&
       t?.status !== 'SUSPENDED' &&
-      !(t?.isAutoPayEnabled && t?.autoPayStatus === 'ACTIVE')
+      !isAutoPayProtected
   );
   return {
     graceEndDate: graceEnd,
     graceDaysTotal,
     graceDaysRemaining,
     isInGraceWindow,
+    isAutoPayProtected,
   };
 }
 
@@ -179,7 +182,7 @@ exports.getTenantById = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Tenant not found (invalid ID)' });
     }
 
-    const tenant = await Tenant.findById(id)
+    let tenant = await Tenant.findById(id)
       .populate('owner', 'name email phone status createdAt')
       .populate({
         path: 'currentSubscription',
@@ -189,6 +192,23 @@ exports.getTenantById = async (req, res) => {
 
     if (!tenant) {
       return res.status(404).json({ success: false, error: 'Tenant not found' });
+    }
+
+    const subEndMs = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate).getTime() : null;
+    if (
+      tenant.razorpaySubscriptionId &&
+      (tenant.isAutoPayEnabled || ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant.autoPayStatus)) &&
+      (!subEndMs || subEndMs <= Date.now() + 24 * 60 * 60 * 1000)
+    ) {
+      await reconcileTenantAutoPayFromRazorpay(tenant);
+      const syncedTenant = await Tenant.findById(id)
+        .populate('owner', 'name email phone status createdAt')
+        .populate({
+          path: 'currentSubscription',
+          populate: { path: 'plan' },
+        })
+        .lean();
+      if (syncedTenant) tenant = syncedTenant;
     }
 
     const [subscriptions, payments, processedWebhooks, reconciliationLogs] = await Promise.all([

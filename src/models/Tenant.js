@@ -35,6 +35,8 @@ const tenantSchema = new mongoose.Schema(
     autoPayCycle: { type: String, trim: true, default: '' },
     autoPayMethod: { type: String, default: 'UPI' },
     autoPayAuthorizedAt: { type: Date },
+    autoPayNextDebitAt: { type: Date, default: null },
+    autoPayRazorpayStatus: { type: String, trim: true, default: '' },
     autoPayFailureReason: { type: String, trim: true },
     autoPayPaymentUrl: { type: String, trim: true, default: '' },
     graceEndDate: { type: Date, default: null },

@@ -2,7 +2,7 @@ const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Tenant = require('../models/Tenant');
 const cache = require('../utils/cache');
-const { computeGraceEndDate } = require('../utils/istTime');
+const { computeGraceEndDate, hasValidAutoPayProtection } = require('../utils/istTime');
 
 const JWT_SECRET = process.env.JWT_SECRET || 'super_secret_jwt_key_billing_saas_2026_express_mongo';
 const AUTH_CACHE_TTL = 60; // seconds (invalidated automatically on profile/tenant mutations)
@@ -183,13 +183,11 @@ const attachTenant = async (req, res, next) => {
           Boolean(currentSub) &&
           currentSub.status !== 'TRIAL' &&
           Number(currentSub?.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
-        isAutoPayActive =
-          Boolean(tenant.isAutoPayEnabled) &&
-          tenant.autoPayStatus === 'ACTIVE' &&
-          Boolean(tenant.razorpaySubscriptionId) &&
-          refreshedPaid;
+        isAutoPayActive = hasValidAutoPayProtection(tenant, currentSub, new Date());
       }
     }
+
+    isAutoPayActive = hasValidAutoPayProtection(tenant, currentSub, new Date());
 
     let accessState = 'ACTIVE';
     let isGracePeriod = false;

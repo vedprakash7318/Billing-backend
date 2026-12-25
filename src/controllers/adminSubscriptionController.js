@@ -26,7 +26,14 @@ const {
   reconcileTenantAllRazorpayPayments,
 } = require('../utils/autoPayRenewalHelper');
 const { ensureGstInvoiceForPayment } = require('../utils/gstInvoicePdf');
-const { computeGraceEndDate, computeRetentionDate, formatISTDate, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
+const {
+  computeGraceEndDate,
+  computeRetentionDate,
+  formatISTDate,
+  hasValidAutoPayProtection,
+  GRACE_PERIOD_DAYS,
+  DAY_MS,
+} = require('../utils/istTime');
 
 // Calculate end date based on duration type and value
 function calculateEndDate(baseDate, durationType, durationValue = 1) {
@@ -272,12 +279,7 @@ exports.getSubscriptionOverview = async (req, res) => {
       Boolean(sub) &&
       sub.status !== 'TRIAL' &&
       Number(sub.plan?.price ?? tenant?.autoPayAmount ?? 0) > 0;
-    const isAutoPayProtected =
-      Boolean(tenant?.isAutoPayEnabled) &&
-      tenant?.autoPayStatus === 'ACTIVE' &&
-      Boolean(tenant?.razorpaySubscriptionId) &&
-      isPaidNonTrial &&
-      sub?.status !== 'HALTED';
+    const isAutoPayProtected = hasValidAutoPayProtection(tenant, sub, new Date());
     const isAutoPayPendingRetry =
       Boolean(tenant?.isAutoPayEnabled) &&
       tenant?.autoPayStatus === 'PAYMENT_FAILED' &&
@@ -285,7 +287,11 @@ exports.getSubscriptionOverview = async (req, res) => {
       isPaidNonTrial &&
       sub?.status !== 'HALTED' &&
       sub?.status !== 'EXPIRED' &&
-      (!tenant?.graceEndDate || new Date() <= new Date(tenant.graceEndDate));
+      (tenant?.graceEndDate
+        ? new Date() <= new Date(tenant.graceEndDate)
+        : sub?.plan?.durationType !== 'MINUTES'
+          ? !sub?.endDate || new Date().getTime() - new Date(sub.endDate).getTime() <= 2 * DAY_MS
+          : !sub?.endDate || new Date() <= new Date(sub.endDate));
 
     if ((isAutoPayProtected || isAutoPayPendingRetry) && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED' || sub.status === 'GRACE' || tenant.status === 'GRACE')) {
       await Promise.all([
@@ -370,6 +376,13 @@ exports.getSubscriptionOverview = async (req, res) => {
         canActivate = true;
         daysRemaining = 0;
         stackedDisplay = 'Expired';
+        if (tenant.status !== 'EXPIRED' || sub.status !== 'EXPIRED') {
+          Promise.all([
+            Tenant.updateOne({ _id: tenantId }, { $set: { status: 'EXPIRED' } }),
+            Subscription.updateOne({ _id: sub._id }, { $set: { status: 'EXPIRED' } }),
+            invalidateTenantAuthCache(tenantId, tenant.owner),
+          ]).catch(() => {});
+        }
       } else {
         accessState =
           sub.cancelAtCycleEnd || sub.status === 'CANCELLED_AT_CYCLE_END'
@@ -466,7 +479,8 @@ exports.getSubscriptionOverview = async (req, res) => {
         targetPlanName: autoPayCheck.planName || null,
         targetAmount: autoPayCheck.amount || 0,
         targetCycle: autoPayCheck.cycleLabel || '',
-        nextDebitDate: autoPayCheck.nextDebitDate || null,
+        nextDebitDate: tenant?.autoPayNextDebitAt || autoPayCheck.nextDebitDate || null,
+        razorpayStatus: tenant?.autoPayRazorpayStatus || '',
       },
       razorpayKeyId: (await resolveRazorpayCredentials()).keyId || '',
       quotas: {
@@ -1412,6 +1426,22 @@ exports.verifyAutoPayMandate = async (req, res) => {
     }
 
     const mandateRef = resolvedSubId || cleanPayId;
+    let rzpNextDebitAt = null;
+    let rzpSubStatus = 'active';
+    if (resolvedSubId) {
+      try {
+        const { client: razorpay } = await getRazorpayClientAndCreds();
+        const rzpSubInfo = await razorpay.subscriptions.fetch(resolvedSubId);
+        if (rzpSubInfo) {
+          const unixTs = rzpSubInfo.charge_at || rzpSubInfo.current_end || rzpSubInfo.start_at;
+          if (unixTs) rzpNextDebitAt = new Date(Number(unixTs) * 1000);
+          if (rzpSubInfo.status) rzpSubStatus = rzpSubInfo.status;
+        }
+      } catch {
+        // Non-fatal: webhook & sync will populate charge_at
+      }
+    }
+
     tenant.isAutoPayEnabled = true;
     tenant.autoPayStatus = 'ACTIVE';
     tenant.autoPayMandateId = mandateRef;
@@ -1422,6 +1452,8 @@ exports.verifyAutoPayMandate = async (req, res) => {
     tenant.autoPayCycle = check.cycleLabel;
     tenant.autoPayMethod = resolvedMethod;
     tenant.autoPayAuthorizedAt = new Date();
+    tenant.autoPayNextDebitAt = rzpNextDebitAt;
+    tenant.autoPayRazorpayStatus = rzpSubStatus;
     tenant.autoPayFailureReason = null;
     tenant.autoPayPaymentUrl = '';
 
