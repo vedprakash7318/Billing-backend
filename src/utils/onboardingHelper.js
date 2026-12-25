@@ -78,6 +78,9 @@ async function provisionStoreAndSubscription({
     const initialWhatsAppQuota =
       plan.freeWhatsAppQuota && plan.freeWhatsAppQuota > 0 ? Number(plan.freeWhatsAppQuota) : 0;
 
+    const planGraceDays = Math.max(0, Number(plan.graceDays) || 0);
+    const computedGraceEnd = computeGraceEndDate(dates.endDate, null, planGraceDays);
+
     createdTenant = await Tenant.create({
       businessName: cleanBusiness,
       slug,
@@ -90,7 +93,7 @@ async function provisionStoreAndSubscription({
       pincode: pincode ? pincode.trim() : null,
       gstin: gstin ? gstin.trim().toUpperCase() : null,
       status: initialStatus,
-      graceEndDate: computeGraceEndDate(dates.endDate),
+      graceEndDate: computedGraceEnd,
       dataRetentionUntil: computeRetentionDate(dates.endDate),
       smsPlanBalance: initialSmsQuota,
       smsBoosterBalance: 0,
@@ -114,7 +117,8 @@ async function provisionStoreAndSubscription({
       plan: plan._id,
       startDate: dates.startDate,
       endDate: dates.endDate,
-      graceEndDate: computeGraceEndDate(dates.endDate),
+      graceDays: planGraceDays,
+      graceEndDate: computedGraceEnd,
       dataRetentionUntil: computeRetentionDate(dates.endDate),
       status: initialStatus,
       paymentStatus: isFreePlan ? 'FREE' : paymentStatus,

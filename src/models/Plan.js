@@ -16,6 +16,7 @@ const planSchema = new mongoose.Schema(
       default: 'MONTHLY',
     },
     durationValue: { type: Number, default: 1 }, // e.g. 7 for daily, 1 for month, 45 for custom days
+    graceDays: { type: Number, default: 0, min: 0 }, // 0 = no grace period unless explicitly configured
     price: { type: Number, default: 0 },
     currency: { type: String, default: 'INR' },
     isPopular: { type: Boolean, default: false },

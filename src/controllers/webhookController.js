@@ -213,9 +213,10 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
     // 3C. subscription.pending -> Renewal payment failed & Razorpay retry in progress -> Notify retry (keep ACTIVE until halted)
     else if (event === 'subscription.pending' && tenant) {
-      const graceEnd = computeGraceEndDate(new Date());
+      const configuredGraceDays = Math.max(0, Number(tenant.currentSubscription?.graceDays ?? tenant.currentSubscription?.plan?.graceDays ?? 0));
+      const graceEnd = configuredGraceDays > 0 ? computeGraceEndDate(new Date(), null, configuredGraceDays) : null;
       tenant.autoPayStatus = 'PAYMENT_FAILED';
-      tenant.graceEndDate = tenant.graceEndDate || graceEnd;
+      tenant.graceEndDate = configuredGraceDays > 0 ? (tenant.graceEndDate || graceEnd) : null;
       if (subEntity?.short_url) tenant.autoPayPaymentUrl = subEntity.short_url;
       tenant.autoPayFailureReason = payment?.error_description || 'Renewal debit failed; Razorpay retry in progress.';
       if (tenant.status === 'GRACE') tenant.status = 'ACTIVE';
@@ -278,7 +279,8 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
     // 3D. subscription.halted -> All payment retries failed -> Read-Only mode + manual payment link
     else if (event === 'subscription.halted' && tenant) {
-      const graceEnd = tenant.graceEndDate || computeGraceEndDate(new Date());
+      const configuredGraceDays = Math.max(0, Number(tenant.currentSubscription?.graceDays ?? tenant.currentSubscription?.plan?.graceDays ?? 0));
+      const graceEnd = configuredGraceDays > 0 ? (tenant.graceEndDate || computeGraceEndDate(new Date(), null, configuredGraceDays)) : null;
       tenant.isAutoPayEnabled = false;
       tenant.autoPayStatus = 'PAYMENT_FAILED';
       tenant.graceEndDate = graceEnd;
@@ -447,8 +449,9 @@ exports.handleRazorpayWebhook = async (req, res) => {
     else if (event === 'payment.failed' && tenant) {
       tenant.autoPayStatus = 'PAYMENT_FAILED';
       tenant.autoPayFailureReason = payment?.error_description || 'Payment debit failed on due date';
-      if (!tenant.graceEndDate && tenant.currentSubscription?.endDate && new Date(tenant.currentSubscription.endDate) <= new Date()) {
-        tenant.graceEndDate = computeGraceEndDate(tenant.currentSubscription.endDate);
+      const configuredGraceDays = Math.max(0, Number(tenant.currentSubscription?.graceDays ?? tenant.currentSubscription?.plan?.graceDays ?? 0));
+      if (configuredGraceDays > 0 && !tenant.graceEndDate && tenant.currentSubscription?.endDate && new Date(tenant.currentSubscription.endDate) <= new Date()) {
+        tenant.graceEndDate = computeGraceEndDate(tenant.currentSubscription.endDate, null, configuredGraceDays);
       }
       await tenant.save();
 

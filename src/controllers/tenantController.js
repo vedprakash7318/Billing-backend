@@ -22,17 +22,26 @@ function attachGraceMetadata(t) {
   const sub = t?.currentSubscription;
   const now = new Date();
   const end = sub?.endDate ? new Date(sub.endDate) : null;
+  const configuredGraceDays = Math.max(0, Number(sub?.graceDays ?? sub?.plan?.graceDays ?? 0));
+  if (configuredGraceDays <= 0 && sub?.status !== 'HALTED') {
+    return {
+      graceEndDate: null,
+      graceDaysTotal: 0,
+      graceDaysRemaining: 0,
+      isInGraceWindow: false,
+    };
+  }
   const graceEnd = t?.graceEndDate
     ? new Date(t.graceEndDate)
     : sub?.graceEndDate
       ? new Date(sub.graceEndDate)
-      : end
-        ? computeGraceEndDate(end, sub?.plan?.durationType)
+      : end && configuredGraceDays > 0
+        ? computeGraceEndDate(end, null, configuredGraceDays)
         : null;
   const graceDaysTotal =
     end && graceEnd
-      ? Math.max(1, Math.round((graceEnd.getTime() - end.getTime()) / DAY_MS) || GRACE_PERIOD_DAYS)
-      : GRACE_PERIOD_DAYS;
+      ? Math.max(1, Math.round((graceEnd.getTime() - end.getTime()) / DAY_MS) || configuredGraceDays)
+      : configuredGraceDays;
   let graceDaysRemaining = graceDaysTotal;
   if (end && graceEnd) {
     if (now > graceEnd) {

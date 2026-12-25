@@ -29,6 +29,7 @@ const subscriptionSchema = new mongoose.Schema(
     plan: { type: mongoose.Schema.Types.ObjectId, ref: 'Plan', required: true },
     startDate: { type: Date, required: true },
     endDate: { type: Date, required: true },
+    graceDays: { type: Number, default: 0, min: 0 },
     graceEndDate: { type: Date, default: null },
     dataRetentionUntil: { type: Date, default: null },
     status: {

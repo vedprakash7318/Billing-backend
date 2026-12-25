@@ -247,7 +247,8 @@ async function activateOneTimeOrderSubscription({
       ? Math.round(Number(amountInPaise) / 100)
       : Number(plan.price || 0);
 
-  const graceEndDate = computeGraceEndDate(endDate, plan.durationType);
+  const planGraceDays = Math.max(0, Number(plan.graceDays) || 0);
+  const graceEndDate = computeGraceEndDate(endDate, null, planGraceDays);
   const dataRetentionUntil = computeRetentionDate(endDate);
 
   const newSub = await Subscription.create({
@@ -257,6 +258,7 @@ async function activateOneTimeOrderSubscription({
     plan: plan._id,
     startDate,
     endDate,
+    graceDays: planGraceDays,
     graceEndDate,
     dataRetentionUntil,
     status: 'ACTIVE',
@@ -411,7 +413,8 @@ async function processAutoPayRenewal({
       ? Math.round(Number(amountInPaise) / 100)
       : plan.price;
 
-  const graceEndDate = computeGraceEndDate(endDate, plan.durationType);
+  const planGraceDays = Math.max(0, Number(plan.graceDays) || 0);
+  const graceEndDate = computeGraceEndDate(endDate, null, planGraceDays);
   const dataRetentionUntil = computeRetentionDate(endDate);
 
   const newSub = await Subscription.create({
@@ -421,6 +424,7 @@ async function processAutoPayRenewal({
     plan: plan._id,
     startDate: now,
     endDate,
+    graceDays: planGraceDays,
     graceEndDate,
     dataRetentionUntil,
     status: 'ACTIVE',
@@ -609,8 +613,10 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       }
 
       const subEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
-      const isPastEnd = Boolean(subEnd && subEnd <= new Date());
-      const graceEnd = tenant.graceEndDate || computeGraceEndDate(subEnd || new Date());
+      const explicitGraceDays = Math.max(0, Number(tenant.currentSubscription?.graceDays ?? tenant.currentSubscription?.plan?.graceDays ?? 0));
+      const graceEnd = explicitGraceDays > 0
+        ? (tenant.graceEndDate || tenant.currentSubscription?.graceEndDate || computeGraceEndDate(subEnd || new Date(), null, explicitGraceDays))
+        : null;
 
       await Tenant.updateOne(
         { _id: tenant._id },
@@ -621,9 +627,9 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
             autoPayFailureReason: failureDetail,
             autoPayPaymentUrl: rzpSub.short_url || '',
             ...(rzpSub.status === 'halted'
-              ? { status: 'GRACE', graceEndDate: graceEnd }
+              ? { status: graceEnd ? 'GRACE' : 'EXPIRED', graceEndDate: graceEnd }
               : rzpSub.status === 'pending' && tenant.status === 'GRACE'
-                ? { status: 'ACTIVE', graceEndDate }
+                ? { status: 'ACTIVE', graceEndDate: graceEnd }
                 : {}),
           },
         }
@@ -648,9 +654,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
               isAutoPayEnabled: rzpSub.status === 'pending',
               autopayStatus: nextStatus,
               status: subDocStatus,
-              ...(rzpSub.status === 'halted' || rzpSub.status === 'pending'
-                ? { graceEndDate: graceEnd }
-                : {}),
+              graceEndDate: graceEnd,
             },
           }
         ).catch(() => {});

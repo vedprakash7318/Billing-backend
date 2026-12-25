@@ -195,10 +195,21 @@ const attachTenant = async (req, res, next) => {
     let isGracePeriod = false;
     let isReadOnly = false;
     let isExpired = false;
+    const configuredGraceDays = Math.max(0, Number(currentSub?.graceDays ?? currentSub?.plan?.graceDays ?? 0));
     let graceEndDate =
-      tenant.graceEndDate ||
-      currentSub?.graceEndDate ||
-      (currentSub?.endDate ? computeGraceEndDate(currentSub.endDate, currentSub?.plan?.durationType) : null);
+      configuredGraceDays > 0
+        ? tenant.graceEndDate ||
+          currentSub?.graceEndDate ||
+          (currentSub?.endDate ? computeGraceEndDate(currentSub.endDate, null, configuredGraceDays) : null)
+        : currentSub?.status === 'HALTED'
+          ? tenant.graceEndDate || currentSub?.graceEndDate || null
+          : null;
+
+    const withinRetryWindow = graceEndDate
+      ? now <= new Date(graceEndDate)
+      : currentSub?.plan?.durationType !== 'MINUTES'
+        ? !currentSub?.endDate || now.getTime() - new Date(currentSub.endDate).getTime() <= 2 * 24 * 60 * 60 * 1000
+        : !currentSub?.endDate || now <= new Date(currentSub.endDate);
 
     const isAutoPayPendingRetry =
       Boolean(tenant.isAutoPayEnabled) &&
@@ -207,7 +218,7 @@ const attachTenant = async (req, res, next) => {
       isPaidNonTrialSub &&
       currentSub?.status !== 'HALTED' &&
       currentSub?.status !== 'EXPIRED' &&
-      (!graceEndDate || now <= new Date(graceEndDate));
+      withinRetryWindow;
 
     // Keep billing ACTIVE while AutoPay mandate is ACTIVE or in Razorpay pending-retry window (Read-Only ONLY after HALTED or non-AutoPay Grace)
     if ((isAutoPayActive || isAutoPayPendingRetry) && currentSub && currentSub.status !== 'HALTED') {

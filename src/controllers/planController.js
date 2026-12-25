@@ -115,6 +115,7 @@ exports.createPlan = async (req, res) => {
       planType = 'PAID',
       durationType = 'MONTHLY',
       durationValue = 1,
+      graceDays = 0,
       price = 0,
       currency = 'INR',
       isPopular = false,
@@ -145,6 +146,7 @@ exports.createPlan = async (req, res) => {
       planType,
       durationType,
       durationValue: Math.max(1, Number(durationValue) || 1),
+      graceDays: Math.max(0, Number(graceDays) || 0),
       price: planType === 'FREE_TRIAL' || planType === 'FREE' ? 0 : Math.max(0, Number(price) || 0),
       currency: currency || 'INR',
       isPopular: Boolean(isPopular),
@@ -200,6 +202,9 @@ exports.updatePlan = async (req, res) => {
     }
     if (updateData.durationValue !== undefined) {
       updateData.durationValue = Math.max(1, Number(updateData.durationValue) || 1);
+    }
+    if (updateData.graceDays !== undefined) {
+      updateData.graceDays = Math.max(0, Number(updateData.graceDays) || 0);
     }
 
     // Check slug collision

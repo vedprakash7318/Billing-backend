@@ -144,12 +144,19 @@ function evaluateAutoPayEligibility(tenant) {
   }
 
   const end = new Date(sub.endDate);
-  const graceEnd = tenant?.graceEndDate || sub.graceEndDate || computeGraceEndDate(end, plan?.durationType);
+  const configuredGraceDays = Math.max(0, Number(sub.graceDays ?? plan?.graceDays ?? 0));
+  const graceEnd = configuredGraceDays > 0
+    ? (tenant?.graceEndDate || sub.graceEndDate || computeGraceEndDate(end, null, configuredGraceDays))
+    : null;
   const isAutoPayActive = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
   const hasPendingAutoPay =
     tenant?.autoPayStatus === 'PAYMENT_FAILED' &&
     Boolean(tenant?.razorpaySubscriptionId) &&
-    now <= new Date(graceEnd);
+    (graceEnd
+      ? now <= new Date(graceEnd)
+      : plan?.durationType !== 'MINUTES'
+        ? now.getTime() - end.getTime() <= 2 * DAY_MS
+        : now <= end);
   if (!isAutoPayActive && !hasPendingAutoPay && (sub.status === 'EXPIRED' || tenant?.status === 'EXPIRED' || end <= now)) {
     return {
       canSetup: false,
@@ -297,31 +304,41 @@ exports.getSubscriptionOverview = async (req, res) => {
     let isGracePeriod = false;
     let isReadOnly = false;
     let accessState = 'ACTIVE';
-    let graceEndDate = sub?.graceEndDate || tenant?.graceEndDate || null;
+    let graceEndDate = null;
     let canActivate = true;
     let renewalOpenDate = null;
     let renewalDaysLeft = 0;
     let stackedDisplay = null;
 
-    let graceDaysTotal = GRACE_PERIOD_DAYS;
-    let graceDaysRemaining = GRACE_PERIOD_DAYS;
+    let graceDaysTotal = 0;
+    let graceDaysRemaining = 0;
 
     if (sub && sub.endDate) {
       const now = new Date();
       const end = new Date(sub.endDate);
       const msLeft = end.getTime() - now.getTime();
       daysRemaining = Math.ceil(msLeft / (1000 * 60 * 60 * 24));
-      if (!graceEndDate && sub.plan?.durationType) {
-        graceEndDate = computeGraceEndDate(end, sub.plan.durationType);
+      const configuredGraceDays = Math.max(0, Number(sub.graceDays ?? sub.plan?.graceDays ?? 0));
+      if (configuredGraceDays > 0) {
+        graceEndDate = sub.graceEndDate || tenant?.graceEndDate || computeGraceEndDate(end, null, configuredGraceDays);
+      } else if (sub.status === 'HALTED' && (sub.graceEndDate || tenant?.graceEndDate)) {
+        graceEndDate = sub.graceEndDate || tenant?.graceEndDate;
+      } else {
+        graceEndDate = null;
       }
       const graceEndMs = graceEndDate ? new Date(graceEndDate).getTime() : end.getTime();
-      graceDaysTotal = Math.max(1, Math.round((graceEndMs - end.getTime()) / DAY_MS) || GRACE_PERIOD_DAYS);
+      graceDaysTotal =
+        graceEndDate && graceEndMs > end.getTime()
+          ? Math.max(1, Math.round((graceEndMs - end.getTime()) / DAY_MS) || configuredGraceDays)
+          : configuredGraceDays;
       graceDaysRemaining =
-        msLeft > 0
-          ? graceDaysTotal
-          : now.getTime() <= graceEndMs
-            ? Math.max(1, Math.ceil((graceEndMs - now.getTime()) / DAY_MS))
-            : 0;
+        graceDaysTotal <= 0
+          ? 0
+          : msLeft > 0
+            ? graceDaysTotal
+            : now.getTime() <= graceEndMs
+              ? Math.max(1, Math.ceil((graceEndMs - now.getTime()) / DAY_MS))
+              : 0;
 
       if ((msLeft <= 0 || sub.status === 'EXPIRED' || sub.status === 'GRACE') && (isAutoPayProtected || isAutoPayPendingRetry)) {
         isExpired = false;
@@ -330,13 +347,13 @@ exports.getSubscriptionOverview = async (req, res) => {
         accessState = 'ACTIVE';
         canActivate = true;
         daysRemaining = Math.max(0, daysRemaining);
-        if (isAutoPayPendingRetry && msLeft <= 0 && graceEndMs > now.getTime()) {
+        if (isAutoPayPendingRetry && msLeft <= 0 && graceDaysTotal > 0 && graceEndMs > now.getTime()) {
           const retryGraceDays = Math.max(1, Math.ceil((graceEndMs - now.getTime()) / (1000 * 60 * 60 * 24)));
           stackedDisplay = `AutoPay Retry • ${retryGraceDays}d grace`;
         } else {
           stackedDisplay = isAutoPayPendingRetry ? 'AutoPay Retry' : 'AutoPay Active';
         }
-      } else if (sub.status === 'HALTED' || (msLeft <= 0 && now.getTime() <= graceEndMs)) {
+      } else if ((sub.status === 'HALTED' && graceEndDate && now.getTime() <= graceEndMs) || (graceEndDate && msLeft <= 0 && now.getTime() <= graceEndMs)) {
         isExpired = false;
         isGracePeriod = true;
         isReadOnly = true;

@@ -182,19 +182,36 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
         await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: true });
       }
 
+      const configuredGraceDays = Math.max(0, Number(sub.graceDays ?? sub.plan?.graceDays ?? 0));
       const graceEndDate =
-        tenant.graceEndDate
-          ? new Date(tenant.graceEndDate)
-          : sub.graceEndDate
-            ? new Date(sub.graceEndDate)
-            : computeGraceEndDate(endDate, sub.plan?.durationType);
+        configuredGraceDays > 0
+          ? tenant.graceEndDate
+            ? new Date(tenant.graceEndDate)
+            : sub.graceEndDate
+              ? new Date(sub.graceEndDate)
+              : computeGraceEndDate(endDate, null, configuredGraceDays)
+          : sub.status === 'HALTED' && (tenant.graceEndDate || sub.graceEndDate)
+            ? new Date(tenant.graceEndDate || sub.graceEndDate)
+            : null;
       const dataRetentionUntil = sub.dataRetentionUntil || computeRetentionDate(endDate);
 
-      // Ensure dataRetentionUntil is recorded (>=90 days retention guarantee; never deletes customer data)
-      if (!sub.dataRetentionUntil || !tenant.dataRetentionUntil) {
+      // Ensure dataRetentionUntil & normalized graceEndDate are recorded
+      if (
+        !sub.dataRetentionUntil ||
+        !tenant.dataRetentionUntil ||
+        (configuredGraceDays === 0 && sub.status !== 'HALTED' && (sub.graceEndDate || tenant.graceEndDate))
+      ) {
         await Promise.all([
           Subscription.updateOne({ _id: sub._id }, { $set: { dataRetentionUntil, graceEndDate } }),
-          Tenant.updateOne({ _id: tenant._id }, { $set: { dataRetentionUntil } }),
+          Tenant.updateOne(
+            { _id: tenant._id },
+            {
+              $set: {
+                dataRetentionUntil,
+                ...(configuredGraceDays === 0 && sub.status !== 'HALTED' ? { graceEndDate: null } : {}),
+              },
+            }
+          ),
         ]).catch(() => {});
       }
 
@@ -218,7 +235,11 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
           freshFlags?.autoPayStatus === 'PAYMENT_FAILED' &&
           Boolean(tenant.razorpaySubscriptionId) &&
           freshSub?.status !== 'HALTED' &&
-          now <= graceEndDate;
+          (graceEndDate
+            ? now <= graceEndDate
+            : sub.plan?.durationType !== 'MINUTES'
+              ? now.getTime() - endDate.getTime() <= 2 * DAY_MS
+              : now <= endDate);
         const stillAutoPayActive =
           Boolean(freshFlags?.isAutoPayEnabled) &&
           freshFlags?.autoPayStatus === 'ACTIVE' &&
@@ -308,8 +329,8 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
         continue;
       }
 
-      // 2. End date has passed (msLeft <= 0): check GRACE vs POST-GRACE EXPIRED
-      if (now <= graceEndDate) {
+      // 2. End date has passed (msLeft <= 0): check GRACE (only when graceEndDate is configured) vs POST-GRACE EXPIRED
+      if (graceEndDate && now <= graceEndDate) {
         // Enter or stay in GRACE PERIOD (Read-Only mode)
         if (
           sub.status !== 'GRACE' ||

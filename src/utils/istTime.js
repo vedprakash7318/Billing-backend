@@ -1,6 +1,6 @@
 const IST_TIMEZONE = 'Asia/Kolkata';
 const DAY_MS = 24 * 60 * 60 * 1000;
-const GRACE_PERIOD_DAYS = Math.max(3, Math.min(5, Number(process.env.GRACE_PERIOD_DAYS) || 4));
+const GRACE_PERIOD_DAYS = Math.max(0, Number(process.env.GRACE_PERIOD_DAYS) || 0);
 const DATA_RETENTION_DAYS = Math.max(90, Number(process.env.DATA_RETENTION_DAYS) || 90);
 
 function getISTParts(dateInput = new Date()) {
@@ -67,10 +67,16 @@ function formatISTDateTime(dateInput) {
   })} IST`;
 }
 
-function computeGraceEndDate(endDate, durationType = 'MONTHLY') {
+function computeGraceEndDate(endDate, durationTypeOrGraceDays = null, explicitGraceDays = null) {
+  const days =
+    typeof explicitGraceDays === 'number'
+      ? Math.max(0, explicitGraceDays)
+      : typeof durationTypeOrGraceDays === 'number'
+        ? Math.max(0, durationTypeOrGraceDays)
+        : GRACE_PERIOD_DAYS;
+  if (days <= 0) return null;
   const base = endDate ? new Date(endDate) : new Date();
-  // Short-minute QA plans still get a clear grace window (4 days by default on day+ plans)
-  return new Date(base.getTime() + GRACE_PERIOD_DAYS * DAY_MS);
+  return new Date(base.getTime() + days * DAY_MS);
 }
 
 function computeRetentionDate(endDate) {

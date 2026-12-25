@@ -139,10 +139,15 @@ exports.clientAdminLogin = async (req, res) => {
         Boolean(tenant?.razorpaySubscriptionId) &&
         stillPaidSub &&
         latestSub?.status !== 'HALTED';
+      const configuredGraceDays = Math.max(0, Number(latestSub?.graceDays ?? latestSub?.plan?.graceDays ?? 0));
       const graceEnd =
-        tenant?.graceEndDate ||
-        latestSub?.graceEndDate ||
-        (latestSub?.endDate ? computeGraceEndDate(latestSub.endDate, latestSub?.plan?.durationType) : null);
+        configuredGraceDays > 0
+          ? tenant?.graceEndDate ||
+            latestSub?.graceEndDate ||
+            (latestSub?.endDate ? computeGraceEndDate(latestSub.endDate, null, configuredGraceDays) : null)
+          : latestSub?.status === 'HALTED'
+            ? tenant?.graceEndDate || latestSub?.graceEndDate || null
+            : null;
 
       const isPostGraceExpired =
         !(stillAutoPayActive && latestSub?.status !== 'HALTED') &&
