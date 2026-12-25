@@ -130,7 +130,7 @@ async function sendReminderStageOnce({
  *     - GRACE_ACTIVE (after endDate while <= graceEndDate — marks GRACE Read-Only)
  *     - GRACE_END (after graceEndDate — marks EXPIRED paywall, preserves data >= 90 days)
  */
-async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
+async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) {
   if (isRunning) return { skipped: true };
   isRunning = true;
 
@@ -145,10 +145,12 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null) {
 
   try {
     const now = nowOverride ? new Date(nowOverride) : new Date();
-    const tenants = await Tenant.find({
+    const tenantQuery = {
       status: { $ne: 'SUSPENDED' },
       currentSubscription: { $ne: null },
-    })
+      ...(options?.tenantId ? { _id: options.tenantId } : {}),
+    };
+    const tenants = await Tenant.find(tenantQuery)
       .populate('owner', 'name email')
       .populate({
         path: 'currentSubscription',
