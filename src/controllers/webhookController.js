@@ -3,6 +3,7 @@ const Tenant = require('../models/Tenant');
 const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const Plan = require('../models/Plan');
+const PaymentRecord = require('../models/PaymentRecord');
 const ProcessedWebhook = require('../models/ProcessedWebhook');
 const PendingPurchase = require('../models/PendingPurchase');
 const cache = require('../utils/cache');
@@ -26,9 +27,10 @@ const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 async function resolveTenantFromWebhookPayload(payload) {
   const payment = payload.payment?.entity;
   const subEntity = payload.subscription?.entity;
-  const paymentId = payment?.id || '';
-  const subId = subEntity?.id || '';
-  const notes = { ...(subEntity?.notes || {}), ...(payment?.notes || {}) };
+  const invoiceEntity = payload.invoice?.entity;
+  const paymentId = payment?.id || invoiceEntity?.payment_id || '';
+  const subId = subEntity?.id || invoiceEntity?.subscription_id || '';
+  const notes = { ...(invoiceEntity?.notes || {}), ...(subEntity?.notes || {}), ...(payment?.notes || {}) };
 
   let tenant = null;
   if (notes.tenantId) {
@@ -336,7 +338,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
       tenant.isAutoPayEnabled = false;
       tenant.autoPayStatus = nextApStatus;
-      tenant.razorpaySubscriptionId = null;
+      tenant.autoPayRazorpayStatus = subEntity?.status || 'cancelled';
       tenant.autoPayFailureReason = `Mandate ${event === 'mandate.revoked' ? 'revoked on UPI app' : 'cancelled'} (${event})`;
       if (stillHasPaidPeriod && tenant.status === 'EXPIRED') {
         tenant.status = 'ACTIVE';
@@ -497,31 +499,58 @@ exports.handleRazorpayWebhook = async (req, res) => {
     }
 
     // 3H. Payment Captured / Order Paid / Subscription Charged (Recurring Renewal + Browser-Close Order Recovery)
-    else if (event === 'payment.captured' || event === 'order.paid' || event === 'subscription.charged') {
+    else if (event === 'payment.captured' || event === 'order.paid' || event === 'subscription.charged' || event === 'invoice.paid') {
       const orderEntity = payload.order?.entity;
-      const effectiveOrderId = payment?.order_id || orderEntity?.id || '';
+      const invoiceEntity = payload.invoice?.entity;
+      const effectiveOrderId = payment?.order_id || orderEntity?.id || invoiceEntity?.order_id || '';
       const orderNotes = { ...notes, ...(orderEntity?.notes || {}) };
+      const effectivePaymentId = payment?.id || invoiceEntity?.payment_id || '';
+      const effectiveAmount = payment?.amount ?? invoiceEntity?.amount_paid ?? invoiceEntity?.amount ?? null;
 
+      const isAddonOnlyInvoice =
+        invoiceEntity &&
+        !invoiceEntity.billing_start &&
+        Array.isArray(invoiceEntity.line_items) &&
+        invoiceEntity.line_items.length > 0 &&
+        invoiceEntity.line_items.every(
+          (li) => li.type === 'addon' || /mandate\s*verification/i.test(String(li.name || ''))
+        );
+      const isAlreadyAuthCharge =
+        effectivePaymentId &&
+        Boolean(
+          await PaymentRecord.findOne({
+            razorpayPaymentId: effectivePaymentId,
+            type: 'AUTOPAY_VERIFICATION',
+          })
+            .select('_id')
+            .lean()
+        );
       const isInitialVerificationCharge =
         event !== 'subscription.charged' &&
         (orderNotes.type === 'UPI_AUTOPAY_MANDATE' ||
-          (orderNotes.authAmount === '1' && Number(payment?.amount) === 100 && subEntity?.status !== 'active'));
+          isAddonOnlyInvoice ||
+          isAlreadyAuthCharge ||
+          (orderNotes.authAmount === '1' &&
+            Number(effectiveAmount) === 100 &&
+            !payment?.invoice_id &&
+            !invoiceEntity &&
+            subEntity?.status !== 'active'));
 
       if (isInitialVerificationCharge) {
         resultSummary = 'ignored_initial_1rs_verification';
-      } else if (orderNotes.type === 'ADMIN_PLAN_UPGRADE' && orderNotes.tenantId && orderNotes.planId && payment?.id) {
+      } else if (orderNotes.type === 'ADMIN_PLAN_UPGRADE' && orderNotes.tenantId && orderNotes.planId && effectivePaymentId) {
         // Recover one-time Admin Plan Purchase if user closed browser before verify-payment callback
         const actRes = await activateOneTimeOrderSubscription({
           tenantId: orderNotes.tenantId,
           planId: orderNotes.planId,
           razorpayOrderId: effectiveOrderId,
-          razorpayPaymentId: payment.id,
+          razorpayPaymentId: effectivePaymentId,
           verifiedVia: 'WEBHOOK',
-          amountInPaise: payment.amount,
+          amountInPaise: effectiveAmount,
         });
         resultSummary = actRes.activated
-          ? `order_recovered_activated:${payment.id}`
-          : `order_already_processed:${payment.id}`;
+          ? `order_recovered_activated:${effectivePaymentId}`
+          : `order_already_processed:${effectivePaymentId}`;
       } else if (orderNotes.type === 'PUBLIC_STORE_SIGNUP' && effectiveOrderId && payment?.id) {
         // Recover Website self-serve signup if user closed browser mid-payment
         const pending = await PendingPurchase.findOne({ razorpayOrderId: effectiveOrderId });
@@ -610,18 +639,26 @@ exports.handleRazorpayWebhook = async (req, res) => {
             resultSummary = 'public_signup_already_provisioned';
           }
         }
-      } else if ((orderNotes.type === 'AUTOPAY_RENEWAL' || event === 'subscription.charged') && payment?.id) {
+      } else if (
+        (orderNotes.type === 'AUTOPAY_RENEWAL' ||
+          event === 'subscription.charged' ||
+          event === 'invoice.paid' ||
+          Boolean(subId) ||
+          Boolean(payment?.invoice_id)) &&
+        effectivePaymentId
+      ) {
         const result = await processAutoPayRenewal({
-          tenantId: orderNotes.tenantId || null,
-          subId: subId || null,
-          paymentId: payment.id,
+          tenantId: orderNotes.tenantId || tenant?._id || null,
+          subId: subId || tenant?.razorpaySubscriptionId || null,
+          paymentId: effectivePaymentId,
           orderId: effectiveOrderId,
-          amountInPaise: payment.amount,
+          amountInPaise: effectiveAmount,
           planId: orderNotes.planId || null,
+          razorpayInvoiceId: invoiceEntity?.id || payment?.invoice_id || '',
           source: 'WEBHOOK',
         });
         resultSummary = result.renewed
-          ? `renewed:${payment.id}`
+          ? `renewed:${effectivePaymentId}`
           : `renewal_skipped:${result.reason}`;
       }
     }

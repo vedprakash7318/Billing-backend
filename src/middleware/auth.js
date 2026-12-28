@@ -161,11 +161,17 @@ const attachTenant = async (req, res, next) => {
 
     // Pre-expiry sync (<24h left) OR expired sync when AutoPay is active
     const msToEnd = currentSub?.endDate ? new Date(currentSub.endDate).getTime() - now.getTime() : null;
+    const recentCancelledWindow =
+      ['CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus) &&
+      msToEnd !== null &&
+      msToEnd <= 0 &&
+      now.getTime() - new Date(currentSub.endDate).getTime() <= 7 * 24 * 60 * 60 * 1000;
     const shouldReconcileAutoPay =
       Boolean(tenant.razorpaySubscriptionId) &&
       isPaidNonTrialSub &&
-      (isAutoPayActive || tenant.autoPayStatus === 'PAYMENT_FAILED') &&
-      (rawSubExpired || tenant.autoPayStatus === 'PAYMENT_FAILED' || (msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000));
+      (((isAutoPayActive || tenant.autoPayStatus === 'PAYMENT_FAILED') &&
+        (rawSubExpired || tenant.autoPayStatus === 'PAYMENT_FAILED' || (msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000))) ||
+        recentCancelledWindow);
 
     if (shouldReconcileAutoPay) {
       const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');

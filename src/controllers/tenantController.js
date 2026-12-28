@@ -197,8 +197,8 @@ exports.getTenantById = async (req, res) => {
     const subEndMs = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate).getTime() : null;
     if (
       tenant.razorpaySubscriptionId &&
-      (tenant.isAutoPayEnabled || ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant.autoPayStatus)) &&
-      (!subEndMs || subEndMs <= Date.now() + 24 * 60 * 60 * 1000)
+      (tenant.isAutoPayEnabled || ['ACTIVE', 'PAYMENT_FAILED', 'CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus)) &&
+      (!subEndMs || subEndMs <= Date.now() + 24 * 60 * 60 * 1000 || tenant.status === 'EXPIRED')
     ) {
       await reconcileTenantAutoPayFromRazorpay(tenant);
       const syncedTenant = await Tenant.findById(id)

@@ -294,6 +294,18 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
       }
 
       // ── B. ONE-TIME / CANCELLED-AT-CYCLE-END / HALTED REMINDER & GRACE FLOW ────
+      if (
+        tenant.razorpaySubscriptionId &&
+        ['CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus) &&
+        msLeft <= 0 &&
+        now.getTime() - endMs <= 7 * DAY_MS
+      ) {
+        const postCancelSync = await reconcileTenantAutoPayFromRazorpay(tenant);
+        if (postCancelSync.renewedAny) {
+          continue;
+        }
+      }
+
       // 1. Pre-expiry scheduled reminders (T-7, T-3, T-1 in IST)
       if (msLeft > 0) {
         let stage = null;

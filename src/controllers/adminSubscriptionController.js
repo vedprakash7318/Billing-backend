@@ -268,12 +268,11 @@ exports.getSubscriptionOverview = async (req, res) => {
     const subEndMs = sub?.endDate ? new Date(sub.endDate).getTime() : null;
     const isAutoPayInitiallyActive =
       Boolean(tenant?.razorpaySubscriptionId) &&
-      (Boolean(tenant?.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant?.autoPayStatus));
+      (Boolean(tenant?.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED', 'CANCELLED', 'REVOKED'].includes(tenant?.autoPayStatus));
     if (
       isAutoPayInitiallyActive &&
       tenant?.razorpaySubscriptionId &&
-      subEndMs &&
-      subEndMs <= Date.now() + 24 * 60 * 60 * 1000
+      (!subEndMs || subEndMs <= Date.now() + 24 * 60 * 60 * 1000 || tenant?.status === 'EXPIRED')
     ) {
       await reconcileTenantAutoPayFromRazorpay(tenant);
       const freshTenant = await Tenant.findById(tenantId)
