@@ -669,8 +669,6 @@ async function activateAutoPayMandateRecord({
         isAutoPayEnabled: true,
         autoRenew: true,
         autopayStatus: 'ACTIVE',
-        paymentMode: 'AUTOPAY',
-        razorpaySubscriptionId: resolvedSubId || '',
         autoPayMandateId: mandateRef,
         cancelAtCycleEnd: false,
         status: 'ACTIVE',
@@ -702,7 +700,7 @@ async function activateAutoPayMandateRecord({
 
     await ensureGstInvoiceForPayment(mandatePayRec, {
       tenant,
-      subscription: currentSub,
+      subscription: null,
       plan,
     }).catch(() => null);
 

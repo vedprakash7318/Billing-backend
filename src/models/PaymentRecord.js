@@ -12,7 +12,7 @@ const paymentRecordSchema = new mongoose.Schema(
     phone: { type: String, trim: true, default: '' },
     type: {
       type: String,
-      enum: ['PLAN_PURCHASE', 'BOOSTER_RECHARGE', 'AUTOPAY_VERIFICATION', 'AUTOPAY_RENEWAL'],
+      enum: ['PLAN_PURCHASE', 'BOOSTER_RECHARGE', 'AUTOPAY_VERIFICATION', 'AUTOPAY_RENEWAL', 'ADMIN_ASSIGNED'],
       default: 'PLAN_PURCHASE',
     },
     status: {

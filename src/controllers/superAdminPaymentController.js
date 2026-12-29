@@ -46,7 +46,12 @@ async function ensureHistoricalPaymentsSynced() {
         .lean();
       if (existing) continue;
 
-      const isRenewal = (s.notes || '').toLowerCase().includes('autopay recurring');
+      const isSuperAdmin =
+        s.paymentMethod === 'MANUAL' ||
+        s.paymentMode === 'MANUAL' ||
+        /extended with|super admin/i.test(s.notes || '') ||
+        (s.paymentMode === 'AUTOPAY' && !s.transactionRef && !/autopay.*renew/i.test(s.notes || ''));
+      const isRenewal = !isSuperAdmin && (s.notes || '').toLowerCase().includes('autopay recurring');
       await PaymentRecord.create({
         tenant: s.tenant._id,
         plan: s.plan?._id || null,
@@ -55,14 +60,14 @@ async function ensureHistoricalPaymentsSynced() {
         ownerName: s.tenant.owner?.name || s.tenant.businessName || '',
         email: s.tenant.email || s.tenant.owner?.email || '',
         phone: s.tenant.phone || s.tenant.owner?.phone || '',
-        type: isRenewal ? 'AUTOPAY_RENEWAL' : 'PLAN_PURCHASE',
+        type: isSuperAdmin ? 'ADMIN_ASSIGNED' : isRenewal ? 'AUTOPAY_RENEWAL' : 'PLAN_PURCHASE',
         status: 'SUCCESS',
         amount: s.amountPaid || 0,
         currency: 'INR',
         paymentMethod: s.paymentMethod || 'RAZORPAY',
         planName: s.plan?.name || 'Subscription Plan',
         razorpayPaymentId: s.transactionRef || '',
-        verifiedVia: s.paymentMethod === 'MANUAL' ? 'MANUAL' : 'HISTORICAL_SYNC',
+        verifiedVia: isSuperAdmin ? 'SUPER_ADMIN' : s.paymentMethod === 'MANUAL' ? 'MANUAL' : 'HISTORICAL_SYNC',
         notes: s.notes || '',
         createdAt: s.createdAt,
         updatedAt: s.updatedAt,

@@ -416,8 +416,14 @@ exports.getSubscriptionOverview = async (req, res) => {
     const unifiedHistory = [];
 
     for (const pr of paymentRecords || []) {
+      const isSuperAdminPr =
+        pr.type === 'ADMIN_ASSIGNED' ||
+        pr.verifiedVia === 'SUPER_ADMIN' ||
+        pr.verifiedVia === 'MANUAL' ||
+        /extended with|super admin/i.test(pr.notes || '');
+      const resolvedType = isSuperAdminPr ? 'ADMIN_ASSIGNED' : (pr.type || 'PLAN_PURCHASE');
       const canConsumeSub =
-        pr.status === 'SUCCESS' && (pr.type === 'PLAN_PURCHASE' || pr.type === 'AUTOPAY_RENEWAL');
+        pr.status === 'SUCCESS' && (resolvedType === 'PLAN_PURCHASE' || resolvedType === 'AUTOPAY_RENEWAL' || resolvedType === 'ADMIN_ASSIGNED');
       const linkedSub = canConsumeSub
         ? (pr.subscription && subsById.get(String(pr.subscription))) ||
           (pr.razorpayPaymentId && subsByTx.get(String(pr.razorpayPaymentId))) ||
@@ -427,7 +433,7 @@ exports.getSubscriptionOverview = async (req, res) => {
 
       if (pr.addOnOrder && addOnsById.has(String(pr.addOnOrder))) {
         matchedAddOnIds.add(String(pr.addOnOrder));
-      } else if (pr.type === 'BOOSTER_RECHARGE' && pr.razorpayPaymentId && addOnsByTx.has(String(pr.razorpayPaymentId))) {
+      } else if (resolvedType === 'BOOSTER_RECHARGE' && pr.razorpayPaymentId && addOnsByTx.has(String(pr.razorpayPaymentId))) {
         matchedAddOnIds.add(String(addOnsByTx.get(String(pr.razorpayPaymentId))._id));
       }
 
@@ -436,24 +442,24 @@ exports.getSubscriptionOverview = async (req, res) => {
         id: `pay_${pr._id}`,
         paymentRecordId: String(pr._id),
         source: 'PAYMENT',
-        type: pr.type || 'PLAN_PURCHASE',
+        type: resolvedType,
         status: pr.status || 'SUCCESS',
         cycleStatus: linkedSub?.status || pr.status || 'SUCCESS',
         title: linkedSub?.plan?.name || pr.planName || 'Payment',
-        cycleLabel: pr.cycleLabel || '',
-        description: pr.notes || '',
+        cycleLabel: pr.cycleLabel || (linkedSub?.plan ? formatCycleLabel(linkedSub.plan.durationType, linkedSub.plan.durationValue) : ''),
+        description: pr.notes || linkedSub?.notes || '',
         amount: Number(pr.amount ?? linkedSub?.amountPaid ?? 0),
-        paymentMethod: pr.paymentMethod || linkedSub?.paymentMethod || 'RAZORPAY',
+        paymentMethod: pr.paymentMethod || linkedSub?.paymentMethod || (resolvedType === 'ADMIN_ASSIGNED' ? 'MANUAL' : 'RAZORPAY'),
         startDate: linkedSub?.startDate || null,
         endDate: linkedSub?.endDate || null,
         razorpayPaymentId: pr.razorpayPaymentId || '',
         razorpayOrderId: pr.razorpayOrderId || '',
-        razorpaySubscriptionId: pr.razorpaySubscriptionId || '',
+        razorpaySubscriptionId: resolvedType === 'ADMIN_ASSIGNED' ? '' : (pr.razorpaySubscriptionId || ''),
         invoiceNumber:
           pr.status === 'SUCCESS'
-            ? pr.invoiceNumber || (linkedSub ? linkedSub.gstInvoiceNumber : '') || ''
+            ? pr.invoiceNumber || (linkedSub && resolvedType !== 'ADMIN_ASSIGNED' ? linkedSub.gstInvoiceNumber : '') || ''
             : '',
-        canDownloadReceipt: Boolean(pr.status === 'SUCCESS' && Number(pr.amount || 0) > 0),
+        canDownloadReceipt: Boolean(pr.status === 'SUCCESS' && Number(pr.amount || 0) > 0 && resolvedType !== 'ADMIN_ASSIGNED'),
         verifiedVia: pr.verifiedVia || '',
         createdAt: createdAtVal,
         dateKey: getISTParts(createdAtVal).dateKey,
@@ -467,28 +473,40 @@ exports.getSubscriptionOverview = async (req, res) => {
         Number(h.amountPaid || 0) === 0 ||
         h.plan?.planType === 'FREE_TRIAL' ||
         h.plan?.planType === 'FREE';
+      const isSuperAdminSub =
+        h.paymentMode === 'MANUAL' ||
+        h.paymentMethod === 'MANUAL' ||
+        /extended with|super admin/i.test(h.notes || '') ||
+        (h.paymentMode === 'AUTOPAY' && !h.transactionRef && !/autopay.*renew/i.test(h.notes || ''));
+      const resolvedSubType = isSuperAdminSub
+        ? 'ADMIN_ASSIGNED'
+        : isFree
+          ? 'FREE_TRIAL'
+          : h.paymentMode === 'AUTOPAY'
+            ? 'AUTOPAY_RENEWAL'
+            : 'PLAN_PURCHASE';
       const normStatus = h.paymentStatus === 'PENDING' ? 'PENDING' : 'SUCCESS';
       const createdAtVal = h.createdAt || h.startDate || new Date();
       unifiedHistory.push({
         id: `sub_${h._id}`,
         paymentRecordId: null,
         source: 'SUBSCRIPTION',
-        type: isFree ? 'FREE_TRIAL' : h.paymentMode === 'AUTOPAY' ? 'AUTOPAY_RENEWAL' : 'PLAN_PURCHASE',
+        type: resolvedSubType,
         status: normStatus,
         cycleStatus: h.status || 'ACTIVE',
         title: h.plan?.name || 'Subscription Plan',
         cycleLabel: h.plan ? formatCycleLabel(h.plan.durationType, h.plan.durationValue) : '',
-        description: h.notes || (isFree ? 'Free Trial / Complimentary Activation' : 'Plan Activated'),
+        description: h.notes || (isSuperAdminSub ? 'Super Admin Activated Plan' : isFree ? 'Free Trial / Complimentary Activation' : 'Plan Activated'),
         amount: Number(h.amountPaid || 0),
-        paymentMethod: h.paymentMethod || (isFree ? 'FREE' : 'MANUAL'),
+        paymentMethod: h.paymentMethod || (isSuperAdminSub ? 'MANUAL' : isFree ? 'FREE' : 'MANUAL'),
         startDate: h.startDate || null,
         endDate: h.endDate || null,
         razorpayPaymentId: h.transactionRef || '',
         razorpayOrderId: h.razorpayOrderId || '',
-        razorpaySubscriptionId: h.razorpaySubscriptionId || '',
-        invoiceNumber: h.gstInvoiceNumber || '',
+        razorpaySubscriptionId: resolvedSubType === 'AUTOPAY_RENEWAL' ? (h.razorpaySubscriptionId || '') : '',
+        invoiceNumber: isSuperAdminSub ? '' : (h.gstInvoiceNumber || ''),
         canDownloadReceipt: false,
-        verifiedVia: h.paymentMethod || '',
+        verifiedVia: isSuperAdminSub ? 'SUPER_ADMIN' : (h.paymentMethod || ''),
         createdAt: createdAtVal,
         dateKey: getISTParts(createdAtVal).dateKey,
       });

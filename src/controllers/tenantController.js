@@ -9,7 +9,8 @@ const AddOnOrder = require('../models/AddOnOrder');
 const PaymentRecord = require('../models/PaymentRecord');
 const ProcessedWebhook = require('../models/ProcessedWebhook');
 const cache = require('../utils/cache');
-const { calculateSubscriptionDates } = require('../utils/duration');
+const { calculateSubscriptionDates, formatDurationLabel } = require('../utils/duration');
+const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
@@ -361,7 +362,9 @@ exports.extendSubscription = async (req, res) => {
       notes,
     } = req.body;
 
-    const tenant = await Tenant.findById(id).populate('currentSubscription');
+    const tenant = await Tenant.findById(id)
+      .populate('owner', 'name email phone')
+      .populate('currentSubscription');
     if (!tenant) {
       return res.status(404).json({ success: false, error: 'Tenant not found' });
     }
@@ -405,15 +408,36 @@ exports.extendSubscription = async (req, res) => {
       endDate: dates.endDate,
       status: plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE',
       paymentStatus: plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE' ? 'FREE' : paymentStatus,
+      paymentMode: 'MANUAL',
       amountPaid: (amountPaid !== undefined && amountPaid !== null && amountPaid !== '') ? Number(amountPaid) : plan.price,
       planDays: dates.durationDays || 0,
       paymentMethod: paymentMethod || 'MANUAL',
-      notes: notes ? notes.trim() : `Extended with ${plan.name}`,
+      notes: notes ? notes.trim() : `Super Admin Activated: ${plan.name}`,
     });
 
     tenant.currentSubscription = newSub._id;
     tenant.status = plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE';
+    tenant.graceEndDate = null;
     await tenant.save();
+
+    await recordPaymentEvent({
+      tenantId: tenant._id,
+      planId: plan._id,
+      subscriptionId: newSub._id,
+      businessName: tenant.businessName,
+      ownerName: tenant.owner?.name || req.user?.name || tenant.businessName,
+      email: tenant.email || tenant.owner?.email || '',
+      phone: tenant.phone || tenant.owner?.phone || '',
+      type: 'ADMIN_ASSIGNED',
+      status: paymentStatus === 'FAILED' ? 'FAILED' : paymentStatus === 'PENDING' ? 'PENDING' : 'SUCCESS',
+      amount: Number(newSub.amountPaid || 0),
+      paymentMethod: newSub.paymentMethod || 'MANUAL',
+      planName: plan.name,
+      cycleLabel: formatDurationLabel(effectiveDurationType, effectiveDurationValue),
+      razorpayPaymentId: '',
+      verifiedVia: 'SUPER_ADMIN',
+      notes: newSub.notes,
+    });
 
     // Credit plan's SMS & WhatsApp quotas if included (Preserving booster quota!)
     await applyPlanQuota(tenant._id, plan);
