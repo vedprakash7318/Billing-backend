@@ -9,7 +9,7 @@ const reminderLogSchema = new mongoose.Schema(
     },
     status: {
       type: String,
-      enum: ['PENDING', 'SENT', 'FAILED'],
+      enum: ['PENDING', 'SENDING', 'SENT', 'FAILED'],
       default: 'PENDING',
     },
     sentAt: { type: Date, default: null },

@@ -182,8 +182,6 @@ exports.handleRazorpayWebhook = async (req, res) => {
                 isAutoPayEnabled: true,
                 autoRenew: true,
                 autopayStatus: 'ACTIVE',
-                paymentMode: 'AUTOPAY',
-                razorpaySubscriptionId: subId || tenant.razorpaySubscriptionId || '',
               },
             }
           );
@@ -326,13 +324,18 @@ exports.handleRazorpayWebhook = async (req, res) => {
       if (isStaleSubscriptionWebhook(tenant, subId)) {
         resultSummary = `ignored_stale_pending:${subId}`;
       } else {
+        const curEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
+        const stillHasPaidPeriod = Boolean(curEnd && curEnd > new Date());
         const configuredGraceDays = Math.max(0, Number(tenant.currentSubscription?.graceDays ?? tenant.currentSubscription?.plan?.graceDays ?? 0));
-        const graceEnd = configuredGraceDays > 0 ? computeGraceEndDate(new Date(), null, configuredGraceDays) : null;
+        const graceEnd = configuredGraceDays > 0 ? computeGraceEndDate(curEnd || new Date(), null, configuredGraceDays) : null;
+        const inExplicitGrace = Boolean(!stillHasPaidPeriod && graceEnd && new Date() <= new Date(graceEnd));
+        const effectiveStatus = stillHasPaidPeriod ? 'ACTIVE' : inExplicitGrace ? 'GRACE' : 'EXPIRED';
+
         tenant.autoPayStatus = 'PAYMENT_FAILED';
-        tenant.graceEndDate = configuredGraceDays > 0 ? (tenant.graceEndDate || graceEnd) : null;
+        tenant.graceEndDate = inExplicitGrace ? (tenant.graceEndDate || graceEnd) : null;
         if (subEntity?.short_url) tenant.autoPayPaymentUrl = subEntity.short_url;
         tenant.autoPayFailureReason = payment?.error_description || 'Renewal debit failed; Razorpay retry in progress.';
-        if (tenant.status === 'GRACE') tenant.status = 'ACTIVE';
+        tenant.status = effectiveStatus;
         await tenant.save();
 
         if (tenant.currentSubscription?._id) {
@@ -340,7 +343,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             { _id: tenant.currentSubscription._id },
             {
               $set: {
-                status: 'ACTIVE',
+                status: effectiveStatus,
                 graceEndDate: tenant.graceEndDate,
                 autopayStatus: 'PAYMENT_FAILED',
               },
@@ -386,6 +389,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             graceEndDate: tenant.graceEndDate,
             mandateId: subId || tenant.autoPayMandateId,
             reason: tenant.autoPayFailureReason,
+            paymentUrl: subEntity?.short_url || tenant.autoPayPaymentUrl || '',
           }).catch(() => {});
         }
         resultSummary = `pending_grace:${tenant._id}`;
@@ -397,11 +401,16 @@ exports.handleRazorpayWebhook = async (req, res) => {
       if (isStaleSubscriptionWebhook(tenant, subId)) {
         resultSummary = `ignored_stale_halted:${subId}`;
       } else {
+        const curEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
+        const stillHasPaidPeriod = Boolean(curEnd && curEnd > new Date());
         const configuredGraceDays = Math.max(0, Number(tenant.currentSubscription?.graceDays ?? tenant.currentSubscription?.plan?.graceDays ?? 0));
-        const graceEnd = configuredGraceDays > 0 ? (tenant.graceEndDate || computeGraceEndDate(new Date(), null, configuredGraceDays)) : null;
+        const graceEnd = configuredGraceDays > 0 ? (tenant.graceEndDate || computeGraceEndDate(curEnd || new Date(), null, configuredGraceDays)) : null;
+        const inGrace = Boolean(!stillHasPaidPeriod && graceEnd && new Date() <= new Date(graceEnd));
+
         tenant.isAutoPayEnabled = false;
         tenant.autoPayStatus = 'PAYMENT_FAILED';
         tenant.graceEndDate = graceEnd;
+        tenant.status = stillHasPaidPeriod ? 'ACTIVE' : inGrace ? 'GRACE' : 'EXPIRED';
         if (subEntity?.short_url) tenant.autoPayPaymentUrl = subEntity.short_url;
         tenant.autoPayFailureReason = payment?.error_description || 'All AutoPay payment retries failed — Read-Only mode active';
         await tenant.save();
@@ -411,7 +420,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             { _id: tenant.currentSubscription._id },
             {
               $set: {
-                status: 'HALTED',
+                status: inGrace ? 'HALTED' : stillHasPaidPeriod ? 'ACTIVE' : 'EXPIRED',
                 graceEndDate: graceEnd,
                 autoRenew: false,
                 isAutoPayEnabled: false,
@@ -459,6 +468,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             graceEndDate: graceEnd,
             mandateId: subId || tenant.autoPayMandateId,
             reason: tenant.autoPayFailureReason,
+            paymentUrl: subEntity?.short_url || tenant.autoPayPaymentUrl || '',
           }).catch(() => {});
         }
         resultSummary = `halted_readonly:${tenant._id}`;
@@ -473,15 +483,19 @@ exports.handleRazorpayWebhook = async (req, res) => {
       if (isStaleSubscriptionWebhook(tenant, subId)) {
         resultSummary = `ignored_stale_cancel:${subId}`;
       } else {
-        const isExternalRevoke = event === 'mandate.revoked' || subEntity?.status === 'cancelled';
-        const nextApStatus = event === 'mandate.revoked' ? 'REVOKED' : 'CANCELLED';
+        const cancelledFromDashboard =
+          tenant.autoPayStatus === 'CANCELLED' || Boolean(tenant.currentSubscription?.cancelAtCycleEnd);
+        const isExternalUpiRevoke = event === 'mandate.revoked' || !cancelledFromDashboard;
+        const nextApStatus = isExternalUpiRevoke ? 'REVOKED' : 'CANCELLED';
         const curEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
         const stillHasPaidPeriod = Boolean(curEnd && curEnd > new Date());
 
         tenant.isAutoPayEnabled = false;
         tenant.autoPayStatus = nextApStatus;
         tenant.autoPayRazorpayStatus = subEntity?.status || 'cancelled';
-        tenant.autoPayFailureReason = `Mandate ${event === 'mandate.revoked' ? 'revoked on UPI app' : 'cancelled'} (${event})`;
+        tenant.autoPayFailureReason = isExternalUpiRevoke
+          ? `Mandate revoked via UPI app (${event})`
+          : `Cancelled from dashboard (${event})`;
         if (stillHasPaidPeriod && tenant.status === 'EXPIRED') {
           tenant.status = 'ACTIVE';
         }
@@ -519,7 +533,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             toEmail,
             ownerName: tenant.owner?.name || tenant.businessName,
             businessName: tenant.businessName,
-            type: isExternalRevoke && event === 'mandate.revoked' ? 'MANDATE_REVOKED' : 'CANCELLED_AT_CYCLE_END',
+            type: isExternalUpiRevoke ? 'MANDATE_REVOKED' : 'CANCELLED_AT_CYCLE_END',
             planName: tenant.autoPayPlanName || tenant.currentSubscription?.plan?.name || '',
             endDate: curEnd,
             mandateId: tenant.autoPayMandateId || subId,
