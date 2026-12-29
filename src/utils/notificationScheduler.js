@@ -219,42 +219,41 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
       }
 
       // ── A. UPI AUTOPAY ACTIVE OR PENDING RETRY FLOW ─────────────────────────────
-      if (isAutoPayActive || (tenant.autoPayStatus === 'PAYMENT_FAILED' && tenant.razorpaySubscriptionId && isPaidNonTrial)) {
-        // Pre-expiry / failed-retry live sync: check if Razorpay processed payment or retry
-        if ((msLeft <= DAY_MS || tenant.autoPayStatus === 'PAYMENT_FAILED') && tenant.razorpaySubscriptionId) {
-          const preSync = await reconcileTenantAutoPayFromRazorpay(tenant);
+      if (
+        isPaidNonTrial &&
+        tenant.razorpaySubscriptionId &&
+        (Boolean(tenant.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant.autoPayStatus))
+      ) {
+        // Near-expiry, expired (up to 14d), or failed-retry live sync: check if Razorpay deducted payment
+        if ((msLeft <= DAY_MS && now.getTime() - endMs <= 14 * DAY_MS) || tenant.autoPayStatus === 'PAYMENT_FAILED') {
+          const preSync = await reconcileTenantAutoPayFromRazorpay(tenant, {
+            bypassThrottle: msLeft <= 0 && tenant.status === 'ACTIVE',
+          });
           if (preSync.renewedAny) {
             continue;
           }
         }
 
-        // Re-check latest AutoPay status in case Razorpay halted/cancelled during sync
+        // Only keep in ACTIVE AutoPay flow while paid period (now < endDate) has not expired;
+        // once endDate passes without payment deduction, fall through to GRACE / EXPIRED!
         const freshFlags = await Tenant.findById(tenant._id)
           .select('isAutoPayEnabled autoPayStatus status graceEndDate')
           .lean();
         const freshSub = await Subscription.findById(sub._id).select('status').lean();
-        const inPendingRetryWindow =
-          Boolean(freshFlags?.isAutoPayEnabled) &&
-          freshFlags?.autoPayStatus === 'PAYMENT_FAILED' &&
-          Boolean(tenant.razorpaySubscriptionId) &&
-          freshSub?.status !== 'HALTED' &&
-          (graceEndDate
-            ? now <= graceEndDate
-            : sub.plan?.durationType !== 'MINUTES'
-              ? now.getTime() - endDate.getTime() <= 2 * DAY_MS
-              : now <= endDate);
-        const stillAutoPayActive = hasValidAutoPayProtection(
-          { ...tenant, ...(freshFlags || {}), currentSubscription: { ...sub, ...(freshSub || {}) } },
-          { ...sub, ...(freshSub || {}) },
-          now
-        );
+        const stillAutoPayActive =
+          msLeft > 0 &&
+          hasValidAutoPayProtection(
+            { ...tenant, ...(freshFlags || {}), currentSubscription: { ...sub, ...(freshSub || {}) } },
+            { ...sub, ...(freshSub || {}) },
+            now
+          );
 
-        if (stillAutoPayActive || inPendingRetryWindow) {
-          // Repair accidentally marked expired/grace states while AutoPay is active or within Razorpay pending-retry window
-          if (sub.status === 'EXPIRED' || sub.status === 'GRACE' || freshFlags.status === 'EXPIRED' || freshFlags.status === 'GRACE') {
+        if (stillAutoPayActive) {
+          // Repair accidentally marked expired/grace states ONLY while current paid cycle still has time remaining
+          if (sub.status === 'EXPIRED' || sub.status === 'GRACE' || freshFlags?.status === 'EXPIRED' || freshFlags?.status === 'GRACE') {
             await Promise.all([
               Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
-              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', ...(stillAutoPayActive ? { graceEndDate: null } : {}) } }),
+              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
               cache.del(`sub_overview_${tenant._id}`),
               cache.del(`stats_${tenant._id}`),
               invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner),
@@ -263,8 +262,6 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
 
           // ~24 hours pre-debit reminder (separate from bank/Razorpay PDN)
           if (
-            stillAutoPayActive &&
-            msLeft > 0 &&
             (msLeft <= AUTOPAY_PRE_DEBIT_WINDOW_MS || daysLeftIST === 1) &&
             toEmail
           ) {

@@ -159,23 +159,21 @@ const attachTenant = async (req, res, next) => {
       tenant.status === 'GRACE' ||
       (currentSub.endDate && new Date(currentSub.endDate) < now);
 
-    // Pre-expiry sync (<24h left) OR expired sync when AutoPay is active
+    // Pre-expiry sync (<24h left) OR expired sync (up to 14d post-expiry) when AutoPay is linked
     const msToEnd = currentSub?.endDate ? new Date(currentSub.endDate).getTime() - now.getTime() : null;
-    const recentCancelledWindow =
-      ['CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus) &&
-      msToEnd !== null &&
-      msToEnd <= 0 &&
-      now.getTime() - new Date(currentSub.endDate).getTime() <= 7 * 24 * 60 * 60 * 1000;
+    const withinPostExpirySyncWindow = msToEnd === null || (msToEnd <= 0 && now.getTime() - new Date(currentSub.endDate).getTime() <= 14 * 24 * 60 * 60 * 1000);
     const shouldReconcileAutoPay =
       Boolean(tenant.razorpaySubscriptionId) &&
       isPaidNonTrialSub &&
-      (((isAutoPayActive || tenant.autoPayStatus === 'PAYMENT_FAILED') &&
-        (rawSubExpired || tenant.autoPayStatus === 'PAYMENT_FAILED' || (msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000))) ||
-        recentCancelledWindow);
+      (Boolean(tenant.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED', 'CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus)) &&
+      ((msToEnd !== null && msToEnd <= 24 * 60 * 60 * 1000 && msToEnd > 0) ||
+        (rawSubExpired && (withinPostExpirySyncWindow || tenant.status === 'ACTIVE')) ||
+        tenant.autoPayStatus === 'PAYMENT_FAILED');
 
     if (shouldReconcileAutoPay) {
       const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
-      await reconcileTenantAutoPayFromRazorpay(tenant);
+      const needsImmediateExpiryCheck = Boolean(currentSub?.endDate && new Date(currentSub.endDate) <= now && !['EXPIRED', 'GRACE'].includes(tenant.status));
+      await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: needsImmediateExpiryCheck });
       const refreshed = await Tenant.findById(tenant._id)
         .populate({
           path: 'currentSubscription',
@@ -185,10 +183,6 @@ const attachTenant = async (req, res, next) => {
       if (refreshed) {
         tenant = refreshed;
         currentSub = tenant.currentSubscription;
-        const refreshedPaid =
-          Boolean(currentSub) &&
-          currentSub.status !== 'TRIAL' &&
-          Number(currentSub?.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
         isAutoPayActive = hasValidAutoPayProtection(tenant, currentSub, new Date());
       }
     }
@@ -209,61 +203,56 @@ const attachTenant = async (req, res, next) => {
           ? tenant.graceEndDate || currentSub?.graceEndDate || null
           : null;
 
-    const withinRetryWindow = graceEndDate
-      ? now <= new Date(graceEndDate)
-      : currentSub?.plan?.durationType !== 'MINUTES'
-        ? !currentSub?.endDate || now.getTime() - new Date(currentSub.endDate).getTime() <= 2 * 24 * 60 * 60 * 1000
-        : !currentSub?.endDate || now <= new Date(currentSub.endDate);
+    const endPassed = Boolean(currentSub?.endDate && new Date(currentSub.endDate) <= now);
+    const hasPaidActivePeriod =
+      Boolean(currentSub) &&
+      currentSub.status !== 'EXPIRED' &&
+      currentSub.status !== 'GRACE' &&
+      currentSub.status !== 'HALTED' &&
+      tenant.status !== 'EXPIRED' &&
+      tenant.status !== 'GRACE' &&
+      !endPassed;
 
-    const isAutoPayPendingRetry =
-      Boolean(tenant.isAutoPayEnabled) &&
-      tenant.autoPayStatus === 'PAYMENT_FAILED' &&
-      Boolean(tenant.razorpaySubscriptionId) &&
-      isPaidNonTrialSub &&
-      currentSub?.status !== 'HALTED' &&
-      currentSub?.status !== 'EXPIRED' &&
-      withinRetryWindow;
-
-    // Keep billing ACTIVE while AutoPay mandate is ACTIVE or in Razorpay pending-retry window (Read-Only ONLY after HALTED or non-AutoPay Grace)
-    if ((isAutoPayActive || isAutoPayPendingRetry) && currentSub && currentSub.status !== 'HALTED') {
+    if (hasPaidActivePeriod) {
       accessState = 'ACTIVE';
       isGracePeriod = false;
       isReadOnly = false;
       isExpired = false;
-      if (tenant.status === 'EXPIRED' || tenant.status === 'GRACE' || currentSub.status === 'EXPIRED' || currentSub.status === 'GRACE') {
-        const Subscription = require('../models/Subscription');
-        await Promise.all([
-          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', ...(isAutoPayActive ? { graceEndDate: null } : {}) } }),
-          Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'ACTIVE' } }),
-          invalidateTenantAuthCache(tenant._id, tenant.owner),
-        ]);
-        tenant.status = 'ACTIVE';
-        currentSub.status = 'ACTIVE';
-      }
     } else if (!currentSub) {
       accessState = 'EXPIRED';
       isExpired = true;
       isReadOnly = true;
-    } else if (currentSub.status === 'EXPIRED' || tenant.status === 'EXPIRED') {
-      accessState = 'EXPIRED';
-      isExpired = true;
+    } else if (graceEndDate && now <= new Date(graceEndDate)) {
+      accessState = 'GRACE';
+      isGracePeriod = true;
       isReadOnly = true;
-    } else if (
-      currentSub.status === 'HALTED' ||
-      currentSub.status === 'GRACE' ||
-      tenant.status === 'GRACE' ||
-      (currentSub.endDate && new Date(currentSub.endDate) < now)
-    ) {
-      if (graceEndDate && now <= new Date(graceEndDate)) {
-        accessState = 'GRACE';
-        isGracePeriod = true;
-        isReadOnly = true;
-        isExpired = true;
-      } else {
-        accessState = 'EXPIRED';
-        isGracePeriod = false;
-        isReadOnly = true;
-        isExpired = true;
+      isExpired = true;
+      if (tenant.status !== 'GRACE' || currentSub.status === 'ACTIVE') {
+        const Subscription = require('../models/Subscription');
+        await Promise.all([
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'GRACE', graceEndDate } }),
+          Subscription.updateOne(
+            { _id: currentSub._id },
+            { $set: { status: currentSub.status === 'HALTED' ? 'HALTED' : 'GRACE', graceEndDate } }
+          ),
+          invalidateTenantAuthCache(tenant._id, tenant.owner),
+        ]).catch(() => {});
+        tenant.status = 'GRACE';
+      }
+    } else {
+      accessState = 'EXPIRED';
+      isGracePeriod = false;
+      isReadOnly = true;
+      isExpired = true;
+      if (tenant.status !== 'EXPIRED' || currentSub.status !== 'EXPIRED') {
+        const Subscription = require('../models/Subscription');
+        await Promise.all([
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED' } }),
+          Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'EXPIRED' } }),
+          invalidateTenantAuthCache(tenant._id, tenant.owner),
+        ]).catch(() => {});
+        tenant.status = 'EXPIRED';
+        currentSub.status = 'EXPIRED';
       }
     }
 

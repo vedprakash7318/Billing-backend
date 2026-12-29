@@ -140,7 +140,7 @@ exports.getPaymentRecords = async (req, res) => {
 
     const skip = (page - 1) * limit;
 
-    const [total, records, aggSummary, autoPayActiveCount, failedCount] = await Promise.all([
+    const [total, records, aggSummary, autoPayActiveCount, failedCount, pendingCount] = await Promise.all([
       PaymentRecord.countDocuments(filter),
       PaymentRecord.find(filter)
         .sort({ createdAt: -1 })
@@ -154,6 +154,7 @@ exports.getPaymentRecords = async (req, res) => {
       ]),
       Tenant.countDocuments({ isAutoPayEnabled: true, autoPayStatus: 'ACTIVE' }),
       PaymentRecord.countDocuments({ status: 'FAILED' }),
+      PaymentRecord.countDocuments({ status: 'PENDING' }),
     ]);
 
     const totalPages = Math.ceil(total / limit) || 1;
@@ -174,6 +175,7 @@ exports.getPaymentRecords = async (req, res) => {
         totalCollected: aggSummary[0]?.totalAmount || 0,
         autoPayActiveCount,
         failedCount,
+        pendingCount,
       },
     });
   } catch (error) {

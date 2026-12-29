@@ -12,6 +12,7 @@ const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, notifySuperAdminNewStore } = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const { resolveRazorpayCredentials, getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
+const { pollRazorpayPaymentStatus } = require('../utils/autoPayRenewalHelper');
 const { ensureGstInvoiceForPayment } = require('../utils/gstInvoicePdf');
 const { formatDurationLabel } = require('../utils/duration');
 
@@ -78,19 +79,6 @@ exports.bookDemo = async (req, res) => {
       note: String(note || '').trim(),
       source: 'WEBSITE',
     });
-
-    if (paymentRecord?._id) {
-      await PaymentRecord.updateOne(
-        { _id: paymentRecord._id },
-        {
-          $set: {
-            invoiceEmailSentAt: emailResult?.sent ? new Date() : null,
-            invoiceEmailStatus: emailResult?.sent ? 'SENT' : 'FAILED',
-            invoiceEmailError: emailResult?.sent ? '' : (emailResult?.reason || ''),
-          },
-        }
-      ).catch(() => {});
-    }
 
     return res.status(201).json({
       success: true,
@@ -226,21 +214,51 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       return res.status(500).json({ success: false, error: 'Payment secret is not configured on server' });
     }
 
-    const expectedSignature = crypto
-      .createHmac('sha256', keySecret)
-      .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-      .digest('hex');
+    let verifiedVia = 'SIGNATURE';
+    const expectedSignature = razorpay_signature
+      ? crypto
+          .createHmac('sha256', keySecret)
+          .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+          .digest('hex')
+      : '';
 
-    if (expectedSignature !== razorpay_signature) {
-      return res.status(400).json({ success: false, error: 'Payment signature verification failed' });
+    if (!razorpay_signature || expectedSignature !== razorpay_signature) {
+      let apiVerified = false;
+      try {
+        const { client: razorpay } = await getRazorpayClientAndCreds();
+        let rzpPayment = await pollRazorpayPaymentStatus(razorpay, razorpay_payment_id, 3, 1200);
+        if (rzpPayment && rzpPayment.order_id === razorpay_order_id) {
+          if (rzpPayment.status === 'authorized') {
+            try {
+              rzpPayment = await razorpay.payments.capture(
+                razorpay_payment_id,
+                rzpPayment.amount,
+                rzpPayment.currency || 'INR'
+              );
+            } catch {
+              const refetched = await razorpay.payments.fetch(razorpay_payment_id).catch(() => null);
+              if (refetched) rzpPayment = refetched;
+            }
+          }
+          if (rzpPayment.status === 'captured') {
+            apiVerified = true;
+            verifiedVia = 'RAZORPAY_API';
+          }
+        }
+      } catch {}
+      if (!apiVerified) {
+        return res.status(400).json({ success: false, error: 'Payment signature verification failed' });
+      }
     }
 
-    // Prevent duplicate activation if user refreshes or clicks twice with same payment ID
-    const existingSub = await Subscription.findOne({ transactionRef: razorpay_payment_id })
-      .populate('tenant')
-      .populate('plan')
-      .lean();
+    // Prevent duplicate activation if user refreshes, clicks twice, or webhook already provisioned
+    const findExistingProvisionedSub = async () =>
+      Subscription.findOne({ transactionRef: razorpay_payment_id })
+        .populate('tenant')
+        .populate('plan')
+        .lean();
 
+    const existingSub = await findExistingProvisionedSub();
     if (existingSub && existingSub.tenant) {
       const links = await resolveAppLinks();
       return res.json({
@@ -264,6 +282,26 @@ exports.verifyAndActivatePurchase = async (req, res) => {
     const cleanEmail = email.toLowerCase().trim();
     const existingUser = await User.findOne({ email: cleanEmail }).lean();
     if (existingUser) {
+      const webhookSub = await findExistingProvisionedSub();
+      if (webhookSub && webhookSub.tenant) {
+        const links = await resolveAppLinks();
+        return res.json({
+          success: true,
+          message: 'Store is already activated for this payment!',
+          data: {
+            businessName: webhookSub.tenant.businessName,
+            slug: webhookSub.tenant.slug,
+            email: cleanEmail,
+            password,
+            planName: webhookSub.plan?.name || 'Active Plan',
+            endDate: webhookSub.endDate,
+            paymentRef: razorpay_payment_id,
+            amountPaid: webhookSub.amountPaid,
+            links,
+            emailSent: true,
+          },
+        });
+      }
       return res.status(409).json({
         success: false,
         error: 'An account with this email already exists.',
@@ -318,7 +356,7 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       cycleLabel: formatDurationLabel(plan.durationType, plan.durationValue),
       razorpayPaymentId: razorpay_payment_id,
       razorpayOrderId: razorpay_order_id,
-      verifiedVia: 'SIGNATURE',
+      verifiedVia,
       notes: 'Website Self-Serve Store Activation',
     });
 
@@ -328,50 +366,58 @@ exports.verifyAndActivatePurchase = async (req, res) => {
     }
 
     const links = await resolveAppLinks();
-    const [emailResult] = await Promise.all([
-      sendStoreActivationEmail({
-        toEmail: cleanEmail,
-        ownerName: ownerName.trim(),
-        businessName: tenant.businessName,
-        password,
-        planName: plan.name,
-        startDate: subscription.startDate,
-        endDate: subscription.endDate,
-        amountPaid: plan.price,
-        paymentRef: razorpay_payment_id,
-        paymentModeLabel: 'One-Time Payment (Razorpay)',
-        billingCycle: formatDurationLabel(plan.durationType, plan.durationValue),
-        invoiceNumber: invoiceBundle?.invoiceNumber || '',
-        attachmentBase64: invoiceBundle?.attachmentBase64 || '',
-        attachmentName: invoiceBundle?.attachmentName || '',
-        appDownloadUrl: links.appDownloadUrl,
-        adminWebUrl: links.adminWebUrl,
-      }),
-      notifySuperAdminNewStore({
-        businessName: tenant.businessName,
-        ownerName: ownerName.trim(),
-        email: cleanEmail,
-        phone,
-        planName: plan.name,
-        amountPaid: plan.price,
-        paymentMethod: 'RAZORPAY',
-        paymentRef: razorpay_payment_id,
-        source: 'Website Self-Purchase',
-      }).catch(() => {}),
-    ]);
+    const emailPromise = sendStoreActivationEmail({
+      toEmail: cleanEmail,
+      ownerName: ownerName.trim(),
+      businessName: tenant.businessName,
+      password,
+      planName: plan.name,
+      startDate: subscription.startDate,
+      endDate: subscription.endDate,
+      amountPaid: plan.price,
+      paymentRef: razorpay_payment_id,
+      paymentModeLabel: 'One-Time Payment (Razorpay)',
+      billingCycle: formatDurationLabel(plan.durationType, plan.durationValue),
+      invoiceNumber: invoiceBundle?.invoiceNumber || '',
+      attachmentBase64: invoiceBundle?.attachmentBase64 || '',
+      attachmentName: invoiceBundle?.attachmentName || '',
+      appDownloadUrl: links.appDownloadUrl,
+      adminWebUrl: links.adminWebUrl,
+    });
 
-    if (paymentRecord?._id) {
-      await PaymentRecord.updateOne(
-        { _id: paymentRecord._id },
-        {
-          $set: {
-            invoiceEmailSentAt: emailResult?.sent ? new Date() : null,
-            invoiceEmailStatus: emailResult?.sent ? 'SENT' : 'FAILED',
-            invoiceEmailError: emailResult?.sent ? '' : (emailResult?.reason || ''),
-          },
+    emailPromise
+      .then((resEmail) => {
+        if (paymentRecord?._id) {
+          PaymentRecord.updateOne(
+            { _id: paymentRecord._id },
+            {
+              $set: {
+                invoiceEmailSentAt: resEmail?.sent ? new Date() : null,
+                invoiceEmailStatus: resEmail?.sent ? 'SENT' : 'FAILED',
+                invoiceEmailError: resEmail?.sent ? '' : (resEmail?.reason || ''),
+              },
+            }
+          ).catch(() => {});
         }
-      ).catch(() => {});
-    }
+      })
+      .catch(() => {});
+
+    notifySuperAdminNewStore({
+      businessName: tenant.businessName,
+      ownerName: ownerName.trim(),
+      email: cleanEmail,
+      phone,
+      planName: plan.name,
+      amountPaid: plan.price,
+      paymentMethod: 'RAZORPAY',
+      paymentRef: razorpay_payment_id,
+      source: 'Website Self-Purchase',
+    }).catch(() => {});
+
+    const emailResult = await Promise.race([
+      emailPromise,
+      new Promise((resolve) => setTimeout(() => resolve({ sent: true, deferred: true }), 4000)),
+    ]);
 
     return res.status(201).json({
       success: true,
@@ -471,19 +517,6 @@ exports.activateFreePurchase = async (req, res) => {
         source: 'Website Free Trial',
       }).catch(() => {}),
     ]);
-
-    if (paymentRecord?._id) {
-      await PaymentRecord.updateOne(
-        { _id: paymentRecord._id },
-        {
-          $set: {
-            invoiceEmailSentAt: emailResult?.sent ? new Date() : null,
-            invoiceEmailStatus: emailResult?.sent ? 'SENT' : 'FAILED',
-            invoiceEmailError: emailResult?.sent ? '' : (emailResult?.reason || ''),
-          },
-        }
-      ).catch(() => {});
-    }
 
     return res.status(201).json({
       success: true,

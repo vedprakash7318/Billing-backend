@@ -2,11 +2,11 @@ const IST_TIMEZONE = 'Asia/Kolkata';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GRACE_PERIOD_DAYS = Math.max(0, Number(process.env.GRACE_PERIOD_DAYS) || 0);
 const DATA_RETENTION_DAYS = Math.max(90, Number(process.env.DATA_RETENTION_DAYS) || 90);
-const AUTOPAY_MULTI_DAY_BUFFER_MS = 48 * 60 * 60 * 1000;
-const AUTOPAY_MINUTES_BUFFER_MS = 5 * 60 * 1000;
+const AUTOPAY_MULTI_DAY_BUFFER_MS = 0;
+const AUTOPAY_MINUTES_BUFFER_MS = 0;
 
-function getAutoPayBufferMs(durationType) {
-  return durationType === 'MINUTES' ? AUTOPAY_MINUTES_BUFFER_MS : AUTOPAY_MULTI_DAY_BUFFER_MS;
+function getAutoPayBufferMs() {
+  return 0;
 }
 
 function hasValidAutoPayProtection(tenant, sub, now = new Date()) {
@@ -20,11 +20,14 @@ function hasValidAutoPayProtection(tenant, sub, now = new Date()) {
     tenant.autoPayStatus === 'ACTIVE' &&
     Boolean(tenant.razorpaySubscriptionId) &&
     isPaidNonTrial &&
-    sub.status !== 'HALTED';
+    sub.status !== 'HALTED' &&
+    sub.status !== 'GRACE' &&
+    sub.status !== 'EXPIRED';
   if (!mandateActive) return false;
   if (!sub.endDate) return true;
   const endMs = new Date(sub.endDate).getTime();
-  return now.getTime() <= endMs + getAutoPayBufferMs(sub.plan?.durationType);
+  // Keep access ACTIVE only while current paid period is valid; once endDate passes without renewal payment, expire strictly.
+  return now.getTime() <= endMs;
 }
 
 function getISTParts(dateInput = new Date()) {

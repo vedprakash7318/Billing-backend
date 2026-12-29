@@ -4,6 +4,7 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const User = require('../models/User');
 const Tenant = require('../models/Tenant');
+const Subscription = require('../models/Subscription');
 const cache = require('../utils/cache');
 const { invalidateUserAuthCache, invalidateTenantAuthCache } = require('../middleware/auth');
 
@@ -115,13 +116,17 @@ exports.clientAdminLogin = async (req, res) => {
         populate: { path: 'plan' },
       });
 
-      // RULE: Staff / Employee cannot login if subscription is expired (AutoPay active stores remain protected)
+      // RULE: Staff / Employee cannot login if subscription is expired (First check Razorpay if AutoPay linked)
       const currentSub = tenant?.currentSubscription;
       const now = new Date();
-      const hasActiveAutoPay = Boolean(tenant?.isAutoPayEnabled) && tenant?.autoPayStatus === 'ACTIVE';
-      if (hasActiveAutoPay && tenant?.razorpaySubscriptionId && (!currentSub?.endDate || new Date(currentSub.endDate) <= now)) {
+      const hasLinkedAutoPay =
+        Boolean(tenant?.razorpaySubscriptionId) &&
+        (Boolean(tenant?.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED', 'CANCELLED', 'REVOKED'].includes(tenant?.autoPayStatus));
+      if (hasLinkedAutoPay && (!currentSub?.endDate || new Date(currentSub.endDate) <= now || tenant?.autoPayStatus === 'PAYMENT_FAILED')) {
         const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
-        await reconcileTenantAutoPayFromRazorpay(tenant);
+        await reconcileTenantAutoPayFromRazorpay(tenant, {
+          bypassThrottle: Boolean(currentSub?.endDate && new Date(currentSub.endDate) <= now && tenant?.status !== 'EXPIRED'),
+        });
         tenant = await Tenant.findById(user.tenant).populate({
           path: 'currentSubscription',
           populate: { path: 'plan' },
@@ -129,16 +134,6 @@ exports.clientAdminLogin = async (req, res) => {
       }
       const { computeGraceEndDate } = require('../utils/istTime');
       const latestSub = tenant?.currentSubscription;
-      const stillPaidSub =
-        Boolean(latestSub) &&
-        latestSub.status !== 'TRIAL' &&
-        Number(latestSub?.plan?.price ?? tenant?.autoPayAmount ?? 0) > 0;
-      const stillAutoPayActive =
-        Boolean(tenant?.isAutoPayEnabled) &&
-        ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant?.autoPayStatus) &&
-        Boolean(tenant?.razorpaySubscriptionId) &&
-        stillPaidSub &&
-        latestSub?.status !== 'HALTED';
       const configuredGraceDays = Math.max(0, Number(latestSub?.graceDays ?? latestSub?.plan?.graceDays ?? 0));
       const graceEnd =
         configuredGraceDays > 0
@@ -150,11 +145,10 @@ exports.clientAdminLogin = async (req, res) => {
             : null;
 
       const isPostGraceExpired =
-        !(stillAutoPayActive && latestSub?.status !== 'HALTED') &&
-        (!latestSub ||
-          latestSub.status === 'EXPIRED' ||
-          tenant?.status === 'EXPIRED' ||
-          (latestSub.endDate && new Date(latestSub.endDate) < now && (!graceEnd || now > new Date(graceEnd))));
+        !latestSub ||
+        latestSub.status === 'EXPIRED' ||
+        tenant?.status === 'EXPIRED' ||
+        (latestSub.endDate && new Date(latestSub.endDate) <= now && (!graceEnd || now > new Date(graceEnd)));
 
       if (isPostGraceExpired) {
         return res.status(403).json({
@@ -168,19 +162,42 @@ exports.clientAdminLogin = async (req, res) => {
         path: 'currentSubscription',
         populate: { path: 'plan' },
       });
-      if (tenant?.isAutoPayEnabled && tenant?.autoPayStatus === 'ACTIVE') {
+      const hasLinkedAutoPay =
+        Boolean(tenant?.razorpaySubscriptionId) &&
+        (Boolean(tenant?.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED', 'CANCELLED', 'REVOKED'].includes(tenant?.autoPayStatus));
+      if (hasLinkedAutoPay) {
         const curEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
-        if (tenant.razorpaySubscriptionId && (!curEnd || curEnd <= new Date())) {
+        if (!curEnd || curEnd <= new Date() || tenant?.autoPayStatus === 'PAYMENT_FAILED') {
           const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
-          await reconcileTenantAutoPayFromRazorpay(tenant);
+          await reconcileTenantAutoPayFromRazorpay(tenant, {
+            bypassThrottle: Boolean(curEnd && curEnd <= new Date() && tenant?.status !== 'EXPIRED'),
+          });
           tenant = await Tenant.findOne({ owner: user._id }).populate({
             path: 'currentSubscription',
             populate: { path: 'plan' },
           });
         }
-        if (tenant?.isAutoPayEnabled && tenant?.autoPayStatus === 'ACTIVE' && tenant.status === 'EXPIRED') {
-          tenant.status = 'ACTIVE';
-          await tenant.save();
+      }
+      // Enforce consistent EXPIRED state if endDate passed without payment (and no grace configured)
+      if (tenant?.currentSubscription?.endDate && new Date(tenant.currentSubscription.endDate) <= new Date()) {
+        const { computeGraceEndDate } = require('../utils/istTime');
+        const subDoc = tenant.currentSubscription;
+        const cGraceDays = Math.max(0, Number(subDoc.graceDays ?? subDoc.plan?.graceDays ?? 0));
+        const gEnd =
+          cGraceDays > 0
+            ? tenant.graceEndDate || subDoc.graceEndDate || computeGraceEndDate(subDoc.endDate, null, cGraceDays)
+            : subDoc.status === 'HALTED'
+              ? tenant.graceEndDate || subDoc.graceEndDate || null
+              : null;
+        if (!gEnd || new Date() > new Date(gEnd)) {
+          if (tenant.status !== 'EXPIRED' || subDoc.status !== 'EXPIRED') {
+            await Promise.all([
+              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED' } }),
+              Subscription.updateOne({ _id: subDoc._id }, { $set: { status: 'EXPIRED' } }),
+            ]).catch(() => {});
+            tenant.status = 'EXPIRED';
+            subDoc.status = 'EXPIRED';
+          }
         }
       }
     }
