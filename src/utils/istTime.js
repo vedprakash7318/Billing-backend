@@ -2,7 +2,7 @@ const IST_TIMEZONE = 'Asia/Kolkata';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GRACE_PERIOD_DAYS = Math.max(0, Number(process.env.GRACE_PERIOD_DAYS) || 0);
 const DATA_RETENTION_DAYS = Math.max(90, Number(process.env.DATA_RETENTION_DAYS) || 90);
-const AUTOPAY_MULTI_DAY_BUFFER_MS = 24 * 60 * 60 * 1000;
+const AUTOPAY_MULTI_DAY_BUFFER_MS = 30 * 60 * 60 * 1000; // Covers Razorpay PDN + T+25h UPI AutoPay execution window past max(endDate, autoPayNextDebitAt) while zero failures exist
 const AUTOPAY_MINUTES_BUFFER_MS = 0;
 
 function getAutoPayBufferMs(durationType) {
