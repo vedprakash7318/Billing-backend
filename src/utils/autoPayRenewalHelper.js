@@ -637,12 +637,17 @@ async function activateAutoPayMandateRecord({
 
     const currentSub = tenant.currentSubscription;
     const now = new Date();
-    const minDebitMs =
-      Date.now() + (billingDurationType !== 'MINUTES' ? (25 * 3600 + 1800) * 1000 : 180 * 1000);
-    const fallbackNextDebit =
-      currentSub?.endDate && new Date(currentSub.endDate).getTime() - Date.now() > 3 * 86400 * 1000
-        ? currentSub.endDate
-        : new Date(Math.max(minDebitMs, currentSub?.endDate ? new Date(currentSub.endDate).getTime() : 0));
+    const nowSec = Math.floor(now.getTime() / 1000);
+    const expiryUnix = currentSub?.endDate ? Math.floor(new Date(currentSub.endDate).getTime() / 1000) : nowSec;
+    const remainingSec = Math.max(0, expiryUnix - nowSec);
+    const minPdnLeadSec = billingDurationType !== 'MINUTES' ? 25 * 3600 : 180;
+    const leadSeconds =
+      remainingSec > 3 * 86400
+        ? 86400
+        : remainingSec > 36 * 3600
+          ? Math.min(86400, remainingSec - minPdnLeadSec)
+          : 0;
+    const fallbackNextDebit = new Date(Math.max(nowSec + minPdnLeadSec, expiryUnix - leadSeconds) * 1000);
     const effectiveNextDebit = rzpNextDebitAt || fallbackNextDebit;
 
     tenant.isAutoPayEnabled = true;

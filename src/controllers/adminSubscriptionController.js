@@ -197,12 +197,17 @@ function evaluateAutoPayEligibility(tenant) {
 
   const billingDurationType = plan.autoPayRenewalDurationType || plan.durationType;
   const billingDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
-  const minDebitMs =
-    Date.now() + (billingDurationType !== 'MINUTES' ? (25 * 3600 + 1800) * 1000 : 180 * 1000);
-  const previewNextDebit =
-    sub.endDate && new Date(sub.endDate).getTime() - Date.now() > 3 * 86400 * 1000
-      ? sub.endDate
-      : new Date(Math.max(minDebitMs, sub.endDate ? new Date(sub.endDate).getTime() : 0));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const expiryUnix = sub.endDate ? Math.floor(new Date(sub.endDate).getTime() / 1000) : nowSec;
+  const remainingSec = Math.max(0, expiryUnix - nowSec);
+  const minPdnLeadSec = billingDurationType !== 'MINUTES' ? 25 * 3600 : 180;
+  const leadSeconds =
+    remainingSec > 3 * 86400
+      ? 86400
+      : remainingSec > 36 * 3600
+        ? Math.min(86400, remainingSec - minPdnLeadSec)
+        : 0;
+  const previewNextDebit = new Date(Math.max(nowSec + minPdnLeadSec, expiryUnix - leadSeconds) * 1000);
 
   return {
     canSetup: true,
@@ -1553,18 +1558,17 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
         });
 
         // RBI/NPCI requires >= 24h Pre-Debit Notification before Cycle 1 charge on Live UPI AutoPay.
-        // For multi-day intro/1-day plans, ensure start_at >= 25.5h (~1 day) from setup so PDN clears reliably;
-        // for >3d plans, schedule 24h before expiry.
+        // Schedule ~25h from setup (safely > 24h PDN) or 24h before expiry on >=2-day plans so debit clears by expiry!
         const nowSec = Math.floor(Date.now() / 1000);
         const expiryUnix = Math.floor(new Date(currentSub.endDate).getTime() / 1000);
         const remainingSec = expiryUnix - nowSec;
+        const minPdnLeadSec = check.durationType !== 'MINUTES' ? 25 * 3600 : 180;
         const leadSeconds =
           remainingSec > 3 * 86400
             ? 86400
-            : remainingSec > 2 * 86400
-              ? 43200
+            : remainingSec > 36 * 3600
+              ? Math.min(86400, remainingSec - minPdnLeadSec)
               : 0;
-        const minPdnLeadSec = check.durationType !== 'MINUTES' ? 25 * 3600 + 1800 : 180;
         const startAt = Math.max(nowSec + minPdnLeadSec, expiryUnix - leadSeconds);
 
         const rzpSub = await razorpay.subscriptions.create({
