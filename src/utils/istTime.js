@@ -2,32 +2,47 @@ const IST_TIMEZONE = 'Asia/Kolkata';
 const DAY_MS = 24 * 60 * 60 * 1000;
 const GRACE_PERIOD_DAYS = Math.max(0, Number(process.env.GRACE_PERIOD_DAYS) || 0);
 const DATA_RETENTION_DAYS = Math.max(90, Number(process.env.DATA_RETENTION_DAYS) || 90);
-const AUTOPAY_MULTI_DAY_BUFFER_MS = 0;
+const AUTOPAY_MULTI_DAY_BUFFER_MS = 24 * 60 * 60 * 1000;
 const AUTOPAY_MINUTES_BUFFER_MS = 0;
 
-function getAutoPayBufferMs() {
-  return 0;
+function getAutoPayBufferMs(durationType) {
+  return durationType === 'MINUTES' ? AUTOPAY_MINUTES_BUFFER_MS : AUTOPAY_MULTI_DAY_BUFFER_MS;
 }
 
+/**
+ * Protects AutoPay-enabled stores ONLY when:
+ * 1. Mandate is genuinely ACTIVE (not PAYMENT_FAILED, CANCELLED, REVOKED, PAUSED, HALTED), AND
+ * 2. Either current paid period is still valid (now <= endDate), OR for non-MINUTES plans
+ *    we are still inside Razorpay's scheduled auto-debit settlement window (max(endDate, autoPayNextDebitAt) + 24h)
+ *    waiting for Razorpay to execute/attempt the debit without a failure yet.
+ * As soon as a debit attempt fails or 24h past scheduled debit passes unpaid, returns false so store expires immediately.
+ */
 function hasValidAutoPayProtection(tenant, sub, now = new Date()) {
   if (!tenant || !sub) return false;
   const isPaidNonTrial =
     sub.status !== 'TRIAL' &&
     sub.paymentStatus !== 'FREE' &&
     Number(sub.plan?.price ?? tenant.autoPayAmount ?? 0) > 0;
+  const rzpStatus = String(tenant.autoPayRazorpayStatus || '').toLowerCase();
+  const rzpBlocked = ['pending', 'halted', 'cancelled', 'paused'].includes(rzpStatus);
   const mandateActive =
     Boolean(tenant.isAutoPayEnabled) &&
     tenant.autoPayStatus === 'ACTIVE' &&
     Boolean(tenant.razorpaySubscriptionId) &&
     isPaidNonTrial &&
+    !rzpBlocked &&
+    !sub.cancelAtCycleEnd &&
     sub.status !== 'HALTED' &&
-    sub.status !== 'GRACE' &&
-    sub.status !== 'EXPIRED';
+    sub.status !== 'CANCELLED_AT_CYCLE_END' &&
+    sub.status !== 'CANCELLED';
   if (!mandateActive) return false;
   if (!sub.endDate) return true;
   const endMs = new Date(sub.endDate).getTime();
-  // Keep access ACTIVE only while current paid period is valid; once endDate passes without renewal payment, expire strictly.
-  return now.getTime() <= endMs;
+  if (now.getTime() <= endMs) return true;
+  if (sub.plan?.durationType === 'MINUTES') return false;
+  const nextDebitMs = tenant.autoPayNextDebitAt ? new Date(tenant.autoPayNextDebitAt).getTime() : 0;
+  const scheduledBaseMs = Math.max(endMs, Number.isFinite(nextDebitMs) ? nextDebitMs : 0);
+  return now.getTime() <= scheduledBaseMs + AUTOPAY_MULTI_DAY_BUFFER_MS;
 }
 
 function getISTParts(dateInput = new Date()) {

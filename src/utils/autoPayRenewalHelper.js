@@ -1030,6 +1030,8 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
     const rzpSubStatus = rzpSub?.status || '';
 
     let renewedAny = false;
+    let latestPlanInvoiceFailed = false;
+    const authMs = tenant.autoPayAuthorizedAt ? new Date(tenant.autoPayAuthorizedAt).getTime() : 0;
     const items = (invList?.items || []).slice().sort((a, b) => (a.issued_at || 0) - (b.issued_at || 0));
 
     const isAddonOnlyInvoice = (inv) => isAddonOnlyRazorpayInvoice(inv, subPlanPrice);
@@ -1046,6 +1048,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       let payId = inv.payment_id || '';
       let paidAmount = inv.amount_paid || inv.amount;
       let capturedFound = false;
+      let invHasFailedAttempt = false;
 
       if ((!payId || inv.status !== 'paid') && inv.order_id) {
         const ordPays = await razorpay.orders.fetchPayments(inv.order_id).catch(() => null);
@@ -1069,6 +1072,10 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
           payId = capturedPay.id;
           paidAmount = capturedPay.amount || paidAmount;
           capturedFound = true;
+        } else {
+          invHasFailedAttempt = (ordPays?.items || []).some(
+            (p) => p.status === 'failed' && (!authMs || (p.created_at ? p.created_at * 1000 : Date.now()) >= authMs - 60000)
+          );
         }
       } else if (inv.payment_id && inv.status !== 'paid') {
         let pObj = await razorpay.payments.fetch(inv.payment_id).catch(() => null);
@@ -1083,10 +1090,15 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
           payId = pObj.id;
           paidAmount = pObj.amount || paidAmount;
           capturedFound = true;
+        } else if (pObj?.status === 'failed') {
+          invHasFailedAttempt = true;
         }
       }
 
-      if (!payId || (inv.status !== 'paid' && !capturedFound)) continue;
+      if (!payId || (inv.status !== 'paid' && !capturedFound)) {
+        if (invHasFailedAttempt) latestPlanInvoiceFailed = true;
+        continue;
+      }
 
       const res = await processAutoPayRenewal({
         tenantId: tenant._id,
@@ -1098,7 +1110,10 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         razorpayInvoiceId: inv.id || '',
         source: 'RAZORPAY_SYNC',
       });
-      if (res.renewed) renewedAny = true;
+      if (res.renewed) {
+        renewedAny = true;
+        latestPlanInvoiceFailed = false;
+      }
     }
 
     // Fallback: if invoices.all didn't surface a just-captured or authorized payment for this subId yet, inspect recent payments directly
@@ -1294,7 +1309,6 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
     } else if (!renewedAny && rzpSub && ['active', 'authenticated', 'created'].includes(rzpSub.status)) {
       const subObj = tenant.currentSubscription;
       const nowTime = new Date();
-      const withinProtection = hasValidAutoPayProtection(tenant, subObj, nowTime);
       const subEnded = Boolean(subObj?.endDate && new Date(subObj.endDate) <= nowTime);
       const explicitGraceDays = Math.max(0, Number(subObj?.graceDays ?? subObj?.plan?.graceDays ?? 0));
       const graceEnd = explicitGraceDays > 0 && subObj?.endDate
@@ -1302,23 +1316,47 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         : null;
       const inGrace = Boolean(subEnded && graceEnd && nowTime <= new Date(graceEnd));
 
+      const effectiveTenantSnapshot = {
+        ...tenant,
+        autoPayRazorpayStatus: latestPlanInvoiceFailed ? 'pending' : rzpSubStatus,
+        ...(nextDebitAt ? { autoPayNextDebitAt: nextDebitAt } : {}),
+        ...(latestPlanInvoiceFailed
+          ? { autoPayStatus: 'PAYMENT_FAILED' }
+          : rzpSub.status === 'active' && tenant.autoPayStatus === 'PAYMENT_FAILED'
+            ? { autoPayStatus: 'ACTIVE', isAutoPayEnabled: true }
+            : {}),
+      };
+      const withinProtection = !latestPlanInvoiceFailed && hasValidAutoPayProtection(effectiveTenantSnapshot, subObj, nowTime);
+
       const scheduleUpdate = {
         autoPayRazorpayStatus: rzpSubStatus,
         ...(nextDebitAt ? { autoPayNextDebitAt: nextDebitAt } : {}),
-        ...(rzpSub.status === 'active' ? { autoPayFailureReason: null, autoPayPaymentUrl: '' } : {}),
+        ...(rzpSub.status === 'active' && !latestPlanInvoiceFailed ? { autoPayFailureReason: null, autoPayPaymentUrl: '' } : {}),
       };
-      if (rzpSub.status === 'active' && tenant.autoPayStatus === 'PAYMENT_FAILED') {
+
+      if (latestPlanInvoiceFailed) {
+        scheduleUpdate.autoPayStatus = 'PAYMENT_FAILED';
+        scheduleUpdate.autoPayFailureReason = 'Razorpay auto-debit attempt failed for current renewal invoice.';
+        if (rzpSub.short_url) scheduleUpdate.autoPayPaymentUrl = rzpSub.short_url;
+      } else if (rzpSub.status === 'active' && tenant.autoPayStatus === 'PAYMENT_FAILED') {
         scheduleUpdate.autoPayStatus = 'ACTIVE';
         scheduleUpdate.isAutoPayEnabled = true;
         scheduleUpdate.graceEndDate = null;
-        if (!subEnded) {
-          scheduleUpdate.status = 'ACTIVE';
-          if (subObj?._id) {
-            await Subscription.updateOne({ _id: subObj._id }, { $set: { status: 'ACTIVE', isAutoPayEnabled: true } }).catch(() => {});
-          }
-        }
       }
-      if (subEnded && !withinProtection) {
+
+      if (withinProtection) {
+        // AutoPay is active & awaiting Razorpay's scheduled debit (no failure occurred) -> heal any premature EXPIRED status!
+        if (tenant.status === 'EXPIRED' || tenant.status === 'GRACE') {
+          scheduleUpdate.status = 'ACTIVE';
+          scheduleUpdate.graceEndDate = null;
+        }
+        if (subObj?._id && ['EXPIRED', 'GRACE'].includes(subObj.status)) {
+          await Subscription.updateOne(
+            { _id: subObj._id },
+            { $set: { status: 'ACTIVE', isAutoPayEnabled: true, graceEndDate: null } }
+          ).catch(() => {});
+        }
+      } else if (subEnded) {
         scheduleUpdate.status = inGrace ? 'GRACE' : 'EXPIRED';
         scheduleUpdate.graceEndDate = inGrace ? graceEnd : null;
         if (subObj?._id) {

@@ -235,6 +235,7 @@ exports.getSubscriptionOverview = async (req, res) => {
     const isStaleExpiryCache =
       cachedOverview &&
       ((cachedEndMs && cachedEndMs <= Date.now() && cachedOverview.currentSubscription?.status !== 'EXPIRED') ||
+        (cachedOverview?.isAutoPayEnabled && cachedOverview?.autoPay?.status === 'ACTIVE' && cachedOverview?.currentSubscription?.status === 'EXPIRED') ||
         (cachedOverview?.autoPay?.status === 'PAYMENT_FAILED' && !cachedOverview?.autoPay?.paymentUrl));
     if (
       cachedOverview &&
@@ -309,6 +310,17 @@ exports.getSubscriptionOverview = async (req, res) => {
     }
     const isAutoPayProtected = hasValidAutoPayProtection(tenant, sub, new Date());
 
+    if (isAutoPayProtected && sub && (tenant.status === 'EXPIRED' || sub.status === 'EXPIRED' || sub.status === 'GRACE' || tenant.status === 'GRACE')) {
+      await Promise.all([
+        Tenant.updateOne({ _id: tenantId }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+        Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+        invalidateTenantAuthCache(tenantId, tenant.owner),
+      ]).catch(() => {});
+      tenant.status = 'ACTIVE';
+      tenant.graceEndDate = null;
+      sub.status = 'ACTIVE';
+    }
+
     const autoPayCheck = evaluateAutoPayEligibility(tenant);
     let daysRemaining = null;
     let isExpired = false;
@@ -351,7 +363,15 @@ exports.getSubscriptionOverview = async (req, res) => {
               ? Math.max(1, Math.ceil((graceEndMs - now.getTime()) / DAY_MS))
               : 0;
 
-      if ((sub.status === 'HALTED' && graceEndDate && now.getTime() <= graceEndMs) || (graceEndDate && msLeft <= 0 && now.getTime() <= graceEndMs)) {
+      if (isAutoPayProtected) {
+        isExpired = false;
+        isGracePeriod = false;
+        isReadOnly = false;
+        accessState = 'ACTIVE';
+        canActivate = true;
+        daysRemaining = Math.max(0, daysRemaining);
+        stackedDisplay = msLeft <= 0 ? 'AutoPay Pending Debit' : 'AutoPay Active';
+      } else if ((sub.status === 'HALTED' && graceEndDate && now.getTime() <= graceEndMs) || (graceEndDate && msLeft <= 0 && now.getTime() <= graceEndMs)) {
         isExpired = false;
         isGracePeriod = true;
         isReadOnly = true;
@@ -579,6 +599,7 @@ exports.getSubscriptionOverview = async (req, res) => {
             renewalDaysLeft,
             isAutoPayEnabled: Boolean(tenant?.isAutoPayEnabled || sub.isAutoPayEnabled),
             autoPayStatus: tenant?.autoPayStatus || (tenant?.isAutoPayEnabled ? 'ACTIVE' : 'INACTIVE'),
+            autoPayNextDebitAt: tenant?.autoPayNextDebitAt || null,
             autoPayPaymentUrl: tenant?.autoPayPaymentUrl || '',
           }
         : null,

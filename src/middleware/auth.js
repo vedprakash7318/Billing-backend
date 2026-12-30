@@ -172,7 +172,11 @@ const attachTenant = async (req, res, next) => {
 
     if (shouldReconcileAutoPay) {
       const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
-      const needsImmediateExpiryCheck = Boolean(currentSub?.endDate && new Date(currentSub.endDate) <= now && !['EXPIRED', 'GRACE'].includes(tenant.status));
+      const needsImmediateExpiryCheck = Boolean(
+        currentSub?.endDate &&
+          new Date(currentSub.endDate) <= now &&
+          (!['EXPIRED', 'GRACE'].includes(tenant.status) || tenant.autoPayStatus === 'ACTIVE')
+      );
       await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: needsImmediateExpiryCheck });
       const refreshed = await Tenant.findById(tenant._id)
         .populate({
@@ -206,18 +210,29 @@ const attachTenant = async (req, res, next) => {
     const endPassed = Boolean(currentSub?.endDate && new Date(currentSub.endDate) <= now);
     const hasPaidActivePeriod =
       Boolean(currentSub) &&
-      currentSub.status !== 'EXPIRED' &&
-      currentSub.status !== 'GRACE' &&
       currentSub.status !== 'HALTED' &&
-      tenant.status !== 'EXPIRED' &&
-      tenant.status !== 'GRACE' &&
-      !endPassed;
+      (isAutoPayActive ||
+        (currentSub.status !== 'EXPIRED' &&
+          currentSub.status !== 'GRACE' &&
+          tenant.status !== 'EXPIRED' &&
+          tenant.status !== 'GRACE' &&
+          !endPassed));
 
     if (hasPaidActivePeriod) {
       accessState = 'ACTIVE';
       isGracePeriod = false;
       isReadOnly = false;
       isExpired = false;
+      if (tenant.status === 'EXPIRED' || tenant.status === 'GRACE' || currentSub.status === 'EXPIRED' || currentSub.status === 'GRACE') {
+        const Subscription = require('../models/Subscription');
+        await Promise.all([
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+          Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+          invalidateTenantAuthCache(tenant._id, tenant.owner),
+        ]).catch(() => {});
+        tenant.status = 'ACTIVE';
+        currentSub.status = 'ACTIVE';
+      }
     } else if (!currentSub) {
       accessState = 'EXPIRED';
       isExpired = true;

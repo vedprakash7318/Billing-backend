@@ -201,7 +201,9 @@ exports.getTenantById = async (req, res) => {
       (tenant.isAutoPayEnabled || ['ACTIVE', 'PAYMENT_FAILED', 'CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus)) &&
       (!subEndMs || subEndMs <= Date.now() + 24 * 60 * 60 * 1000 || tenant.status === 'EXPIRED')
     ) {
-      await reconcileTenantAutoPayFromRazorpay(tenant);
+      await reconcileTenantAutoPayFromRazorpay(tenant, {
+        bypassThrottle: Boolean(tenant.status === 'EXPIRED' && tenant.autoPayStatus === 'ACTIVE'),
+      });
       const syncedTenant = await Tenant.findById(id)
         .populate('owner', 'name email phone status createdAt')
         .populate({

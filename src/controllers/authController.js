@@ -132,8 +132,9 @@ exports.clientAdminLogin = async (req, res) => {
           populate: { path: 'plan' },
         });
       }
-      const { computeGraceEndDate } = require('../utils/istTime');
+      const { computeGraceEndDate, hasValidAutoPayProtection } = require('../utils/istTime');
       const latestSub = tenant?.currentSubscription;
+      const autoPayProtected = hasValidAutoPayProtection(tenant, latestSub, now);
       const configuredGraceDays = Math.max(0, Number(latestSub?.graceDays ?? latestSub?.plan?.graceDays ?? 0));
       const graceEnd =
         configuredGraceDays > 0
@@ -145,10 +146,11 @@ exports.clientAdminLogin = async (req, res) => {
             : null;
 
       const isPostGraceExpired =
-        !latestSub ||
-        latestSub.status === 'EXPIRED' ||
-        tenant?.status === 'EXPIRED' ||
-        (latestSub.endDate && new Date(latestSub.endDate) <= now && (!graceEnd || now > new Date(graceEnd)));
+        !autoPayProtected &&
+        (!latestSub ||
+          latestSub.status === 'EXPIRED' ||
+          tenant?.status === 'EXPIRED' ||
+          (latestSub.endDate && new Date(latestSub.endDate) <= now && (!graceEnd || now > new Date(graceEnd))));
 
       if (isPostGraceExpired) {
         return res.status(403).json({
@@ -170,7 +172,7 @@ exports.clientAdminLogin = async (req, res) => {
         if (!curEnd || curEnd <= new Date() || tenant?.autoPayStatus === 'PAYMENT_FAILED') {
           const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
           await reconcileTenantAutoPayFromRazorpay(tenant, {
-            bypassThrottle: Boolean(curEnd && curEnd <= new Date() && tenant?.status !== 'EXPIRED'),
+            bypassThrottle: Boolean(curEnd && curEnd <= new Date() && (tenant?.status !== 'EXPIRED' || tenant?.autoPayStatus === 'ACTIVE')),
           });
           tenant = await Tenant.findOne({ owner: user._id }).populate({
             path: 'currentSubscription',
@@ -178,25 +180,36 @@ exports.clientAdminLogin = async (req, res) => {
           });
         }
       }
-      // Enforce consistent EXPIRED state if endDate passed without payment (and no grace configured)
-      if (tenant?.currentSubscription?.endDate && new Date(tenant.currentSubscription.endDate) <= new Date()) {
-        const { computeGraceEndDate } = require('../utils/istTime');
+      // Heal ACTIVE if waiting in scheduled AutoPay debit window, else enforce EXPIRED past endDate
+      if (tenant?.currentSubscription) {
+        const { computeGraceEndDate, hasValidAutoPayProtection } = require('../utils/istTime');
         const subDoc = tenant.currentSubscription;
-        const cGraceDays = Math.max(0, Number(subDoc.graceDays ?? subDoc.plan?.graceDays ?? 0));
-        const gEnd =
-          cGraceDays > 0
-            ? tenant.graceEndDate || subDoc.graceEndDate || computeGraceEndDate(subDoc.endDate, null, cGraceDays)
-            : subDoc.status === 'HALTED'
-              ? tenant.graceEndDate || subDoc.graceEndDate || null
-              : null;
-        if (!gEnd || new Date() > new Date(gEnd)) {
-          if (tenant.status !== 'EXPIRED' || subDoc.status !== 'EXPIRED') {
+        if (hasValidAutoPayProtection(tenant, subDoc, new Date())) {
+          if (tenant.status !== 'ACTIVE' || subDoc.status !== 'ACTIVE') {
             await Promise.all([
-              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED' } }),
-              Subscription.updateOne({ _id: subDoc._id }, { $set: { status: 'EXPIRED' } }),
+              Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
+              Subscription.updateOne({ _id: subDoc._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
             ]).catch(() => {});
-            tenant.status = 'EXPIRED';
-            subDoc.status = 'EXPIRED';
+            tenant.status = 'ACTIVE';
+            subDoc.status = 'ACTIVE';
+          }
+        } else if (subDoc.endDate && new Date(subDoc.endDate) <= new Date()) {
+          const cGraceDays = Math.max(0, Number(subDoc.graceDays ?? subDoc.plan?.graceDays ?? 0));
+          const gEnd =
+            cGraceDays > 0
+              ? tenant.graceEndDate || subDoc.graceEndDate || computeGraceEndDate(subDoc.endDate, null, cGraceDays)
+              : subDoc.status === 'HALTED'
+                ? tenant.graceEndDate || subDoc.graceEndDate || null
+                : null;
+          if (!gEnd || new Date() > new Date(gEnd)) {
+            if (tenant.status !== 'EXPIRED' || subDoc.status !== 'EXPIRED') {
+              await Promise.all([
+                Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED' } }),
+                Subscription.updateOne({ _id: subDoc._id }, { $set: { status: 'EXPIRED' } }),
+              ]).catch(() => {});
+              tenant.status = 'EXPIRED';
+              subDoc.status = 'EXPIRED';
+            }
           }
         }
       }

@@ -234,25 +234,22 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
           }
         }
 
-        // Only keep in ACTIVE AutoPay flow while paid period (now < endDate) has not expired;
-        // once endDate passes without payment deduction, fall through to GRACE / EXPIRED!
+        // Keep in ACTIVE AutoPay flow while paid period OR waiting within scheduled debit settlement window (no failure yet)
         const freshFlags = await Tenant.findById(tenant._id)
-          .select('isAutoPayEnabled autoPayStatus status graceEndDate')
+          .select('isAutoPayEnabled autoPayStatus autoPayRazorpayStatus autoPayNextDebitAt autoPayAmount status graceEndDate')
           .lean();
-        const freshSub = await Subscription.findById(sub._id).select('status').lean();
-        const stillAutoPayActive =
-          msLeft > 0 &&
-          hasValidAutoPayProtection(
-            { ...tenant, ...(freshFlags || {}), currentSubscription: { ...sub, ...(freshSub || {}) } },
-            { ...sub, ...(freshSub || {}) },
-            now
-          );
+        const freshSub = await Subscription.findById(sub._id).select('status cancelAtCycleEnd').lean();
+        const stillAutoPayActive = hasValidAutoPayProtection(
+          { ...tenant, ...(freshFlags || {}), currentSubscription: { ...sub, ...(freshSub || {}) } },
+          { ...sub, ...(freshSub || {}) },
+          now
+        );
 
         if (stillAutoPayActive) {
-          // Repair accidentally marked expired/grace states ONLY while current paid cycle still has time remaining
+          // Repair accidentally marked expired/grace states while AutoPay debit is still scheduled/pending (not failed)
           if (sub.status === 'EXPIRED' || sub.status === 'GRACE' || freshFlags?.status === 'EXPIRED' || freshFlags?.status === 'GRACE') {
             await Promise.all([
-              Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE' } }),
+              Subscription.updateOne({ _id: sub._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
               Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'ACTIVE', graceEndDate: null } }),
               cache.del(`sub_overview_${tenant._id}`),
               cache.del(`stats_${tenant._id}`),
@@ -262,6 +259,7 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
 
           // ~24 hours pre-debit reminder (separate from bank/Razorpay PDN)
           if (
+            msLeft > 0 &&
             (msLeft <= AUTOPAY_PRE_DEBIT_WINDOW_MS || daysLeftIST === 1) &&
             toEmail
           ) {
