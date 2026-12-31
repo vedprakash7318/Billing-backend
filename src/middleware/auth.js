@@ -172,12 +172,7 @@ const attachTenant = async (req, res, next) => {
 
     if (shouldReconcileAutoPay) {
       const { reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
-      const needsImmediateExpiryCheck = Boolean(
-        currentSub?.endDate &&
-          new Date(currentSub.endDate) <= now &&
-          (!['EXPIRED', 'GRACE'].includes(tenant.status) || tenant.autoPayStatus === 'ACTIVE')
-      );
-      await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: needsImmediateExpiryCheck });
+      await reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle: false });
       const refreshed = await Tenant.findById(tenant._id)
         .populate({
           path: 'currentSubscription',
@@ -211,12 +206,8 @@ const attachTenant = async (req, res, next) => {
     const hasPaidActivePeriod =
       Boolean(currentSub) &&
       currentSub.status !== 'HALTED' &&
-      (isAutoPayActive ||
-        (currentSub.status !== 'EXPIRED' &&
-          currentSub.status !== 'GRACE' &&
-          tenant.status !== 'EXPIRED' &&
-          tenant.status !== 'GRACE' &&
-          !endPassed));
+      currentSub.status !== 'CANCELLED' &&
+      (isAutoPayActive || !endPassed);
 
     if (hasPaidActivePeriod) {
       accessState = 'ACTIVE';
@@ -241,8 +232,8 @@ const attachTenant = async (req, res, next) => {
       accessState = 'GRACE';
       isGracePeriod = true;
       isReadOnly = true;
-      isExpired = true;
-      if (tenant.status !== 'GRACE' || currentSub.status === 'ACTIVE') {
+      isExpired = false;
+      if (tenant.status !== 'GRACE' || !['GRACE', 'HALTED'].includes(currentSub.status)) {
         const Subscription = require('../models/Subscription');
         await Promise.all([
           Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'GRACE', graceEndDate } }),
@@ -259,11 +250,12 @@ const attachTenant = async (req, res, next) => {
       isGracePeriod = false;
       isReadOnly = true;
       isExpired = true;
-      if (tenant.status !== 'EXPIRED' || currentSub.status !== 'EXPIRED') {
+      const retentionUntil = currentSub.dataRetentionUntil || new Date(new Date(currentSub.endDate || now).getTime() + 90 * 24 * 60 * 60 * 1000);
+      if (tenant.status !== 'EXPIRED' || currentSub.status !== 'EXPIRED' || tenant.graceEndDate) {
         const Subscription = require('../models/Subscription');
         await Promise.all([
-          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED' } }),
-          Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'EXPIRED' } }),
+          Tenant.updateOne({ _id: tenant._id }, { $set: { status: 'EXPIRED', graceEndDate: null, dataRetentionUntil: retentionUntil } }),
+          Subscription.updateOne({ _id: currentSub._id }, { $set: { status: 'EXPIRED', graceEndDate: null, dataRetentionUntil: retentionUntil } }),
           invalidateTenantAuthCache(tenant._id, tenant.owner),
         ]).catch(() => {});
         tenant.status = 'EXPIRED';

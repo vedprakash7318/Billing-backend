@@ -151,7 +151,7 @@ exports.createPlan = async (req, res) => {
         ? Math.max(1, Number(req.body.autoPayRenewalDurationValue) || 1)
         : null,
       graceDays: Math.max(0, Number(graceDays) || 0),
-      price: planType === 'FREE_TRIAL' || planType === 'FREE' ? 0 : Math.max(0, Number(price) || 0),
+      price: planType === 'FREE_TRIAL' || planType === 'FREE' ? 0 : Math.max(1, Number(price) || 0),
       currency: currency || 'INR',
       isPopular: Boolean(isPopular),
       isActive: Boolean(isActive),
@@ -197,15 +197,64 @@ exports.updatePlan = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Plan not found (invalid ID)' });
     }
 
-    const updateData = { ...req.body };
+    const allowedFields = [
+      'name',
+      'slug',
+      'description',
+      'planType',
+      'durationType',
+      'durationValue',
+      'autoPayRenewalDurationType',
+      'autoPayRenewalDurationValue',
+      'graceDays',
+      'price',
+      'currency',
+      'isPopular',
+      'isActive',
+      'maxInvoices',
+      'maxCustomers',
+      'maxProducts',
+      'maxUsers',
+      'features',
+      'isSmsEnabled',
+      'freeSmsQuota',
+      'isWhatsAppEnabled',
+      'freeWhatsAppQuota',
+      'sortOrder',
+    ];
+    const updateData = {};
+    for (const key of allowedFields) {
+      if (req.body[key] !== undefined) {
+        updateData[key] = req.body[key];
+      }
+    }
 
-    if (updateData.name) updateData.name = updateData.name.trim();
-    if (updateData.slug) updateData.slug = updateData.slug.trim().toLowerCase();
-    if (updateData.price !== undefined) {
-      updateData.price = updateData.planType === 'FREE_TRIAL' || updateData.planType === 'FREE' ? 0 : Math.max(0, Number(updateData.price) || 0);
+    if (updateData.name) updateData.name = String(updateData.name).trim();
+    if (updateData.slug) updateData.slug = String(updateData.slug).trim().toLowerCase();
+    if (updateData.price !== undefined || updateData.planType !== undefined) {
+      const existingPlan = await Plan.findById(id).select('planType price').lean();
+      const effPlanType = updateData.planType || existingPlan?.planType;
+      const effPrice = updateData.price !== undefined ? Number(updateData.price) || 0 : Number(existingPlan?.price) || 0;
+      if (effPlanType === 'FREE_TRIAL' || effPlanType === 'FREE') {
+        updateData.price = 0;
+      } else {
+        if (effPrice < 1) {
+          return res.status(400).json({ success: false, error: 'Paid plans must have a price of at least ₹1 (Razorpay minimum)' });
+        }
+        updateData.price = effPrice;
+      }
     }
     if (updateData.durationValue !== undefined) {
       updateData.durationValue = Math.max(1, Number(updateData.durationValue) || 1);
+    }
+    if (updateData.autoPayRenewalDurationType !== undefined) {
+      updateData.autoPayRenewalDurationType = updateData.autoPayRenewalDurationType || null;
+      if (!updateData.autoPayRenewalDurationType) {
+        updateData.autoPayRenewalDurationValue = null;
+      }
+    }
+    if (updateData.autoPayRenewalDurationValue !== undefined && updateData.autoPayRenewalDurationValue !== null) {
+      updateData.autoPayRenewalDurationValue = Math.max(1, Number(updateData.autoPayRenewalDurationValue) || 1);
     }
     if (updateData.graceDays !== undefined) {
       updateData.graceDays = Math.max(0, Number(updateData.graceDays) || 0);

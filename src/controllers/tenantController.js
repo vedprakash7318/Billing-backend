@@ -12,12 +12,17 @@ const cache = require('../utils/cache');
 const { calculateSubscriptionDates, formatDurationLabel } = require('../utils/duration');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const { creditBoosterQuota, applyPlanQuota } = require('../utils/quotaHelper');
-const { invalidateTenantAuthCache } = require('../middleware/auth');
+const { invalidateTenantAuthCache, invalidateUserAuthCache } = require('../middleware/auth');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 const { sendStoreActivationEmail, sendSubscriptionEventEmail } = require('../utils/emailService');
-const { reconcileTenantAllRazorpayPayments, reconcileTenantAutoPayFromRazorpay } = require('../utils/autoPayRenewalHelper');
+const {
+  reconcileTenantAllRazorpayPayments,
+  reconcileTenantAutoPayFromRazorpay,
+  cancelRazorpaySubscriptionSafely,
+} = require('../utils/autoPayRenewalHelper');
+const { getRazorpayClientAndCreds } = require('../utils/razorpayHelper');
 const { runSubscriptionAndAutoPayCheck } = require('../utils/notificationScheduler');
-const { computeGraceEndDate, hasValidAutoPayProtection, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
+const { computeGraceEndDate, computeRetentionDate, hasValidAutoPayProtection, GRACE_PERIOD_DAYS, DAY_MS } = require('../utils/istTime');
 
 function attachGraceMetadata(t) {
   const sub = t?.currentSubscription;
@@ -402,14 +407,25 @@ exports.extendSubscription = async (req, res) => {
     }
 
     const dates = calculateSubscriptionDates(effectiveDurationType, effectiveDurationValue, startDate);
+    const planGraceDays = Math.max(0, Number(plan.graceDays) || 0);
+    const graceEndDate = computeGraceEndDate(dates.endDate, null, planGraceDays);
+    const dataRetentionUntil = computeRetentionDate(dates.endDate);
+    const isTrialOrFree = plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE';
+    const normPayStatus = isTrialOrFree ? 'FREE' : paymentStatus;
+    const isPaidExtension = normPayStatus === 'PAID' || normPayStatus === 'FREE' || normPayStatus === 'WAIVED';
 
     const newSub = await Subscription.create({
       tenant: tenant._id,
+      user: tenant.owner?._id || tenant.owner || null,
+      productType: 'BILLING',
       plan: plan._id,
       startDate: dates.startDate,
       endDate: dates.endDate,
-      status: plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE',
-      paymentStatus: plan.planType === 'FREE_TRIAL' || plan.planType === 'FREE' ? 'FREE' : paymentStatus,
+      graceDays: planGraceDays,
+      graceEndDate,
+      dataRetentionUntil,
+      status: !isPaidExtension ? 'EXPIRED' : plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE',
+      paymentStatus: normPayStatus,
       paymentMode: 'MANUAL',
       amountPaid: (amountPaid !== undefined && amountPaid !== null && amountPaid !== '') ? Number(amountPaid) : plan.price,
       planDays: dates.durationDays || 0,
@@ -418,8 +434,28 @@ exports.extendSubscription = async (req, res) => {
     });
 
     tenant.currentSubscription = newSub._id;
-    tenant.status = plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE';
-    tenant.graceEndDate = null;
+    tenant.dataRetentionUntil = dataRetentionUntil;
+    if (isPaidExtension) {
+      tenant.status = plan.planType === 'FREE_TRIAL' ? 'TRIAL' : 'ACTIVE';
+      tenant.graceEndDate = null;
+      tenant.autoPayPaymentUrl = '';
+      if (tenant.autoPayStatus === 'PAYMENT_FAILED') {
+        tenant.autoPayFailureReason = null;
+      }
+    }
+    const existingApPlanId = tenant.autoPayPlan ? String(tenant.autoPayPlan) : '';
+    if (tenant.razorpaySubscriptionId && existingApPlanId && existingApPlanId !== String(plan._id)) {
+      try {
+        const { client: rzp } = await getRazorpayClientAndCreds();
+        await cancelRazorpaySubscriptionSafely(rzp, tenant.razorpaySubscriptionId, false);
+        tenant.razorpaySubscriptionId = null;
+      } catch (cancelErr) {
+        console.warn('extendSubscription old AutoPay cancel warning:', cancelErr.message);
+      }
+      tenant.isAutoPayEnabled = false;
+      tenant.autoPayStatus = 'INACTIVE';
+      tenant.autoPayFailureReason = `Plan changed by Super Admin to ${plan.name}`;
+    }
     await tenant.save();
 
     await recordPaymentEvent({
@@ -441,13 +477,14 @@ exports.extendSubscription = async (req, res) => {
       notes: newSub.notes,
     });
 
-    // Credit plan's SMS & WhatsApp quotas if included (Preserving booster quota!)
-    await applyPlanQuota(tenant._id, plan);
+    if (isPaidExtension) {
+      // Credit plan's SMS & WhatsApp quotas if included (Preserving booster quota!)
+      await applyPlanQuota(tenant._id, plan);
+    }
+    const ownerIdStr = tenant.owner?._id ? tenant.owner._id.toString() : tenant.owner ? tenant.owner.toString() : '';
     await cache.del(`sub_overview_${id}`);
     await cache.del(`stats_${id}`);
-    await cache.delPattern(`*${id}*`);
-    await cache.flush();
-    await invalidateTenantAuthCache(tenant._id, tenant.owner);
+    await invalidateTenantAuthCache(tenant._id, ownerIdStr);
 
     try {
       await AuditLog.create({
@@ -521,7 +558,19 @@ exports.updateTenant = async (req, res) => {
 
     if (Object.keys(userUpdate).length > 0) {
       await User.findByIdAndUpdate(tenant.owner, userUpdate);
+      if (status) {
+        await User.updateMany({ tenant: tenant._id }, { $set: { status: status === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE' } });
+      }
     }
+
+    const staffUsers = await User.find({ tenant: tenant._id }).select('_id').lean();
+    await Promise.all([
+      cache.del(`sub_overview_${id}`),
+      cache.del(`stats_${id}`),
+      invalidateTenantAuthCache(tenant._id, tenant.owner),
+      invalidateUserAuthCache(tenant.owner),
+      ...staffUsers.map((u) => invalidateUserAuthCache(u._id)),
+    ]).catch(() => {});
 
     return res.json({
       success: true,
@@ -541,14 +590,62 @@ exports.deleteTenant = async (req, res) => {
       return res.status(404).json({ success: false, error: 'Tenant not found (invalid ID)' });
     }
 
-    const tenant = await Tenant.findById(id);
+    const tenant = await Tenant.findById(id).populate('currentSubscription');
     if (!tenant) {
       return res.status(404).json({ success: false, error: 'Tenant not found' });
     }
 
-    await Subscription.deleteMany({ tenant: tenant._id });
-    await User.findByIdAndDelete(tenant.owner);
-    await Tenant.findByIdAndDelete(id);
+    const forceDelete = req.query.force === 'true' || req.body?.force === true;
+    const retentionUntil =
+      tenant.dataRetentionUntil ||
+      tenant.currentSubscription?.dataRetentionUntil ||
+      (tenant.currentSubscription?.endDate ? computeRetentionDate(tenant.currentSubscription.endDate) : null);
+    if (!forceDelete && retentionUntil && new Date() < new Date(retentionUntil)) {
+      return res.status(409).json({
+        success: false,
+        error: `90-day data retention policy is active until ${new Date(retentionUntil).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata' })}. Pass ?force=true to permanently purge early.`,
+      });
+    }
+
+    if (tenant.razorpaySubscriptionId) {
+      try {
+        const { client: rzp } = await getRazorpayClientAndCreds();
+        await cancelRazorpaySubscriptionSafely(rzp, tenant.razorpaySubscriptionId, false);
+      } catch {}
+    }
+
+    const Invoice = require('../models/Invoice');
+    const Product = require('../models/Product');
+    const Category = require('../models/Category');
+    const BillSetting = require('../models/BillSetting');
+    const PaymentMode = require('../models/PaymentMode');
+    const MessageLog = require('../models/MessageLog');
+    const SupportTicket = require('../models/SupportTicket');
+    const staffUsers = await User.find({ tenant: tenant._id }).select('_id').lean();
+
+    await Promise.all([
+      Subscription.deleteMany({ tenant: tenant._id }),
+      PaymentRecord.deleteMany({ tenant: tenant._id }),
+      AddOnOrder.deleteMany({ tenant: tenant._id }),
+      Invoice.deleteMany({ tenant: tenant._id }),
+      Product.deleteMany({ tenant: tenant._id }),
+      Category.deleteMany({ tenant: tenant._id }),
+      BillSetting.deleteMany({ tenant: tenant._id }),
+      PaymentMode.deleteMany({ tenant: tenant._id }),
+      MessageLog.deleteMany({ tenant: tenant._id }),
+      SupportTicket.deleteMany({ tenant: tenant._id }),
+      User.deleteMany({ tenant: tenant._id }),
+      User.findByIdAndDelete(tenant.owner),
+      Tenant.findByIdAndDelete(id),
+    ]);
+
+    await Promise.all([
+      cache.del(`sub_overview_${id}`),
+      cache.del(`stats_${id}`),
+      invalidateTenantAuthCache(tenant._id, tenant.owner),
+      invalidateUserAuthCache(tenant.owner),
+      ...staffUsers.map((u) => invalidateUserAuthCache(u._id)),
+    ]).catch(() => {});
 
     return res.json({ success: true, message: 'Tenant and admin credentials deleted' });
   } catch (error) {

@@ -53,6 +53,11 @@ const globalSettingSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    razorpayWebhookSecret: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     supportCategories: {
       type: [
         {

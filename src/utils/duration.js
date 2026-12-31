@@ -19,20 +19,31 @@ function calculateSubscriptionDates(durationType, durationValue = 1, startDateIn
       endDate.setDate(endDate.getDate() + val * 7);
       break;
 
-    case 'MONTHLY':
+    case 'MONTHLY': {
+      const targetDay = endDate.getDate();
+      endDate.setDate(1);
       endDate.setMonth(endDate.getMonth() + val);
+      const lastDay = new Date(endDate.getFullYear(), endDate.getMonth() + 1, 0).getDate();
+      endDate.setDate(Math.min(targetDay, lastDay));
       break;
+    }
 
-    case 'YEARLY':
-      endDate.setFullYear(endDate.getFullYear() + val);
+    case 'YEARLY': {
+      const targetDay = endDate.getDate();
+      const targetMonth = endDate.getMonth();
+      endDate.setDate(1);
+      endDate.setFullYear(endDate.getFullYear() + val, targetMonth, 1);
+      const lastDay = new Date(endDate.getFullYear(), targetMonth + 1, 0).getDate();
+      endDate.setDate(Math.min(targetDay, lastDay));
       break;
+    }
 
     case 'CUSTOM_DAYS':
       endDate.setDate(endDate.getDate() + val);
       break;
 
     case 'LIFETIME':
-      endDate.setFullYear(endDate.getFullYear() + 25);
+      endDate.setFullYear(endDate.getFullYear() + 100);
       break;
 
     default:

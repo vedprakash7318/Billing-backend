@@ -129,6 +129,7 @@ exports.createPurchaseOrder = async (req, res) => {
     const order = await razorpay.orders.create({
       amount: amountInPaise,
       currency: plan.currency || 'INR',
+      payment_capture: 1,
       receipt,
       notes: {
         type: 'PUBLIC_STORE_SIGNUP',
@@ -205,8 +206,8 @@ exports.verifyAndActivatePurchase = async (req, res) => {
       planId,
     } = req.body;
 
-    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
-      return res.status(400).json({ success: false, error: 'Incomplete payment verification payload' });
+    if (!razorpay_order_id || !razorpay_payment_id) {
+      return res.status(400).json({ success: false, error: 'Incomplete payment verification payload (order_id and payment_id required)' });
     }
 
     const { keySecret } = await resolveRazorpayCredentials();
@@ -215,40 +216,67 @@ exports.verifyAndActivatePurchase = async (req, res) => {
     }
 
     let verifiedVia = 'SIGNATURE';
-    const expectedSignature = razorpay_signature
-      ? crypto
-          .createHmac('sha256', keySecret)
-          .update(`${razorpay_order_id}|${razorpay_payment_id}`)
-          .digest('hex')
-      : '';
+    let sigMatched = false;
+    if (razorpay_signature && typeof razorpay_signature === 'string') {
+      const expectedSignature = crypto
+        .createHmac('sha256', keySecret)
+        .update(`${razorpay_order_id}|${razorpay_payment_id}`)
+        .digest('hex');
+      const expBuf = Buffer.from(expectedSignature, 'utf8');
+      const sigBuf = Buffer.from(razorpay_signature, 'utf8');
+      sigMatched = expBuf.length === sigBuf.length && crypto.timingSafeEqual(expBuf, sigBuf);
+    }
 
-    if (!razorpay_signature || expectedSignature !== razorpay_signature) {
-      let apiVerified = false;
-      try {
-        const { client: razorpay } = await getRazorpayClientAndCreds();
-        let rzpPayment = await pollRazorpayPaymentStatus(razorpay, razorpay_payment_id, 3, 1200);
-        if (rzpPayment && rzpPayment.order_id === razorpay_order_id) {
-          if (rzpPayment.status === 'authorized') {
-            try {
-              rzpPayment = await razorpay.payments.capture(
-                razorpay_payment_id,
-                rzpPayment.amount,
-                rzpPayment.currency || 'INR'
-              );
-            } catch {
-              const refetched = await razorpay.payments.fetch(razorpay_payment_id).catch(() => null);
-              if (refetched) rzpPayment = refetched;
-            }
-          }
-          if (rzpPayment.status === 'captured') {
-            apiVerified = true;
-            verifiedVia = 'RAZORPAY_API';
-          }
-        }
-      } catch {}
-      if (!apiVerified) {
-        return res.status(400).json({ success: false, error: 'Payment signature verification failed' });
+    let verifiedAmountInPaise = null;
+    try {
+      const { client: razorpay } = await getRazorpayClientAndCreds();
+      const [rzpOrder, rzpPayInit] = await Promise.all([
+        razorpay.orders.fetch(razorpay_order_id).catch(() => null),
+        sigMatched
+          ? razorpay.payments.fetch(razorpay_payment_id).catch(() => null)
+          : pollRazorpayPaymentStatus(razorpay, razorpay_payment_id, 3, 1200).catch(() => null),
+      ]);
+
+      if (rzpOrder?.notes?.planId && String(rzpOrder.notes.planId) !== String(planId)) {
+        return res.status(400).json({ success: false, error: 'Order plan mismatch. Payment rejected.' });
       }
+      if (rzpPayInit && rzpPayInit.order_id && rzpPayInit.order_id !== razorpay_order_id) {
+        return res.status(400).json({ success: false, error: 'Payment does not belong to this order.' });
+      }
+
+      let rzpPayment = rzpPayInit;
+      if (rzpPayment && rzpPayment.status === 'authorized') {
+        try {
+          rzpPayment = await razorpay.payments.capture(
+            razorpay_payment_id,
+            rzpPayment.amount,
+            rzpPayment.currency || 'INR'
+          );
+        } catch {
+          const refetched = await razorpay.payments.fetch(razorpay_payment_id).catch(() => null);
+          if (refetched) rzpPayment = refetched;
+        }
+      }
+
+      if (rzpPayment) {
+        verifiedAmountInPaise = rzpPayment.amount || null;
+        if (!sigMatched && rzpPayment.status === 'captured' && rzpPayment.order_id === razorpay_order_id) {
+          sigMatched = true;
+          verifiedVia = 'RAZORPAY_API';
+        } else if (!sigMatched && (rzpPayment.status === 'created' || rzpPayment.status === 'authorized')) {
+          return res.status(202).json({
+            success: true,
+            pending: true,
+            status: 'PENDING',
+            message: 'Payment bank se confirm ho raha hai. Kuch seconds me aapka account activate ho jayega.',
+            data: { orderId: razorpay_order_id, paymentId: razorpay_payment_id, status: 'PENDING' },
+          });
+        }
+      }
+    } catch {}
+
+    if (!sigMatched) {
+      return res.status(400).json({ success: false, error: 'Payment signature verification failed' });
     }
 
     // Prevent duplicate activation if user refreshes, clicks twice, or webhook already provisioned
@@ -257,6 +285,20 @@ exports.verifyAndActivatePurchase = async (req, res) => {
         .populate('tenant')
         .populate('plan')
         .lean();
+
+    const claimPending = await PendingPurchase.findOneAndUpdate(
+      { razorpayOrderId: razorpay_order_id, status: 'PENDING' },
+      { $set: { status: 'PROCESSING' } },
+      { new: true }
+    ).catch(() => null);
+
+    if (!claimPending) {
+      for (let i = 0; i < 4; i++) {
+        const alreadySub = await findExistingProvisionedSub();
+        if (alreadySub && alreadySub.tenant) break;
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
 
     const existingSub = await findExistingProvisionedSub();
     if (existingSub && existingSub.tenant) {
@@ -311,6 +353,9 @@ exports.verifyAndActivatePurchase = async (req, res) => {
     const plan = await Plan.findById(planId);
     if (!plan) {
       return res.status(404).json({ success: false, error: 'Selected plan not found' });
+    }
+    if (verifiedAmountInPaise !== null && Math.round(Number(plan.price) * 100) > Number(verifiedAmountInPaise)) {
+      return res.status(400).json({ success: false, error: 'Paid amount does not match selected plan price' });
     }
 
     const { tenant, subscription } = await provisionStoreAndSubscription({

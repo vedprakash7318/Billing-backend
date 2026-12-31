@@ -3,8 +3,13 @@ const cache = require('../utils/cache');
 
 function serializeSettingsForSuperAdmin(settings) {
   const obj = settings.toObject ? settings.toObject() : { ...settings };
+  const hasWebhookSecretConfigured = Boolean(
+    (process.env.RAZORPAY_WEBHOOK_SECRET || '').trim() || (obj.razorpayWebhookSecret || '').trim()
+  );
   delete obj.razorpayKeyId;
   delete obj.razorpayKeySecret;
+  delete obj.razorpayWebhookSecret;
+  obj.hasWebhookSecretConfigured = hasWebhookSecretConfigured;
   return obj;
 }
 
@@ -48,6 +53,7 @@ exports.updateGlobalSettings = async (req, res) => {
       supportWhatsAppNumber,
       supportCallNumber,
       supportEmail,
+      razorpayWebhookSecret,
     } = req.body;
 
     let settings = await GlobalSetting.findOne();
@@ -66,6 +72,9 @@ exports.updateGlobalSettings = async (req, res) => {
     if (supportWhatsAppNumber !== undefined) settings.supportWhatsAppNumber = String(supportWhatsAppNumber).trim();
     if (supportCallNumber !== undefined) settings.supportCallNumber = String(supportCallNumber).trim();
     if (supportEmail !== undefined) settings.supportEmail = String(supportEmail).trim();
+    if (razorpayWebhookSecret !== undefined && String(razorpayWebhookSecret).trim()) {
+      settings.razorpayWebhookSecret = String(razorpayWebhookSecret).trim();
+    }
 
     await settings.save();
     await cache.flush();

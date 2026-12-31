@@ -8,6 +8,7 @@ const GlobalSetting = require('../models/GlobalSetting');
 const MessageLog = require('../models/MessageLog');
 const cache = require('../utils/cache');
 const { deductMessageQuota } = require('../utils/quotaHelper');
+const { getISTParts } = require('../utils/istTime');
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -15,7 +16,7 @@ function escapeRegex(text) {
 }
 
 function generateInvoiceNumber() {
-  const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const dateStr = getISTParts(new Date()).dateKey.replace(/-/g, '');
   const randomPart = Math.floor(1000 + Math.random() * 9000);
   return `INV-${dateStr}-${randomPart}`;
 }
@@ -572,7 +573,11 @@ exports.sendInvoiceReceipt = async (req, res) => {
 exports.exportInvoicesCsv = async (req, res) => {
   try {
     const tenantId = req.tenant._id;
-    const invoices = await Invoice.find({ tenant: tenantId, isDeleted: { $ne: true } })
+    const csvFilter = { tenant: tenantId, isDeleted: { $ne: true } };
+    if (req.user?.role === 'STAFF' && req.user?._id) {
+      csvFilter['billedBy.user'] = req.user._id;
+    }
+    const invoices = await Invoice.find(csvFilter)
       .sort({ createdAt: -1 })
       .limit(5000)
       .lean();
@@ -602,15 +607,15 @@ exports.exportInvoicesCsv = async (req, res) => {
     for (const inv of invoices) {
       const line = [
         csvEscape(inv.invoiceNumber),
-        csvEscape(inv.createdAt ? new Date(inv.createdAt).toISOString() : ''),
+        csvEscape(inv.createdAt ? new Date(inv.createdAt).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) : ''),
         csvEscape(inv.customerName || 'Walk-in'),
         csvEscape(inv.customerPhone || ''),
         Number(inv.subtotal || 0).toFixed(2),
         Number(inv.discount || 0).toFixed(2),
-        Number(inv.taxTotal || 0).toFixed(2),
-        Number(inv.totalAmount || 0).toFixed(2),
-        csvEscape(inv.paymentMethod || ''),
-        csvEscape(inv.paymentStatus || ''),
+        Number(inv.tax || 0).toFixed(2),
+        Number(inv.grandTotal || 0).toFixed(2),
+        csvEscape(inv.paymentMode || 'CASH'),
+        csvEscape(inv.paymentStatus || 'PAID'),
       ];
       rows.push(line.join(','));
     }

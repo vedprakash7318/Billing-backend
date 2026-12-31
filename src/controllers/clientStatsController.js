@@ -5,12 +5,10 @@ const Invoice = require('../models/Invoice');
 const BillSetting = require('../models/BillSetting');
 const GlobalSetting = require('../models/GlobalSetting');
 const cache = require('../utils/cache');
+const { getISTParts, getISTDayBounds, hasValidAutoPayProtection } = require('../utils/istTime');
 
 function getLocalDateStr(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
+  return getISTParts(date).dateKey;
 }
 
 exports.getClientStats = async (req, res) => {
@@ -25,16 +23,10 @@ exports.getClientStats = async (req, res) => {
     }
 
     const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-    const startOfYesterday = new Date(startOfToday);
-    startOfYesterday.setDate(startOfYesterday.getDate() - 1);
-    const endOfYesterday = new Date(endOfToday);
-    endOfYesterday.setDate(endOfYesterday.getDate() - 1);
-
-    const startOfWeek = new Date(startOfToday);
-    startOfWeek.setDate(startOfWeek.getDate() - 6);
+    const { start: startOfToday, end: endOfToday } = getISTDayBounds(now);
+    const yesterdayRef = new Date(startOfToday.getTime() - 12 * 3600 * 1000);
+    const { start: startOfYesterday, end: endOfYesterday } = getISTDayBounds(yesterdayRef);
+    const startOfWeek = new Date(startOfToday.getTime() - 6 * 24 * 3600 * 1000);
 
     // STAFF DASHBOARD: Only personal sales, today vs yesterday comparison & 7-day performance
     if (isStaff) {
@@ -196,10 +188,9 @@ exports.getClientStats = async (req, res) => {
       return res.json({ success: true, data: staffPayload });
     }
 
-    const startOfMonth = new Date(startOfToday);
-    startOfMonth.setDate(startOfMonth.getDate() - 29);
-
-    const startOfYear = new Date(now.getFullYear(), 0, 1, 0, 0, 0, 0);
+    const startOfMonth = new Date(startOfToday.getTime() - 29 * 24 * 3600 * 1000);
+    const { year: istYear } = getISTParts(now);
+    const startOfYear = new Date(`${istYear}-01-01T00:00:00.000+05:30`);
 
     const [
       totalProducts,
@@ -281,7 +272,7 @@ exports.getClientStats = async (req, res) => {
       const invDate = new Date(inv.createdAt);
       const amount = Number(inv.grandTotal) || 0;
       const dateStr = getLocalDateStr(invDate);
-      const monthIndex = invDate.getMonth();
+      const monthIndex = Math.max(0, Math.min(11, getISTParts(invDate).month - 1));
 
       // Year total
       yearSales += amount;
@@ -392,8 +383,16 @@ exports.getClientStats = async (req, res) => {
 
     // Subscription status
     const sub = req.tenant.currentSubscription;
-    const isAutoPayActive =
-      Boolean(req.tenant.isAutoPayEnabled) && req.tenant.autoPayStatus === 'ACTIVE';
+    const isAutoPayActive = hasValidAutoPayProtection(req.tenant, sub, now);
+    const configuredGraceDays = Math.max(0, Number(sub?.graceDays ?? sub?.plan?.graceDays ?? 0));
+    const graceEndRaw = configuredGraceDays > 0 ? (req.tenant.graceEndDate || sub?.graceEndDate) : (sub?.status === 'HALTED' ? (req.tenant.graceEndDate || sub?.graceEndDate) : null);
+    const isGracePeriod = Boolean(
+      sub &&
+        !isAutoPayActive &&
+        graceEndRaw &&
+        now <= new Date(graceEndRaw) &&
+        (sub.status === 'HALTED' || (sub.endDate && new Date(sub.endDate) <= now))
+    );
     let daysRemaining = null;
     let stackedDisplay = null;
     let isExpiringSoon = false;
@@ -401,22 +400,32 @@ exports.getClientStats = async (req, res) => {
 
     if (sub && sub.endDate) {
       const end = new Date(sub.endDate);
-      daysRemaining = Math.ceil((end.getTime() - now.getTime()) / (1000 * 60 * 60 * 24));
-      if (daysRemaining > 0) {
-        if (sub.stackedPreviousDays && sub.stackedPreviousDays > 0) {
+      const msLeft = end.getTime() - now.getTime();
+      daysRemaining = Math.ceil(msLeft / (1000 * 60 * 60 * 24));
+      if (isAutoPayActive) {
+        daysRemaining = Math.max(0, daysRemaining);
+        stackedDisplay = msLeft <= 0 ? 'AutoPay Pending Debit' : 'AutoPay Active';
+      } else if (isGracePeriod) {
+        daysRemaining = 0;
+        const gDays = Math.max(1, Math.ceil((new Date(graceEndRaw).getTime() - now.getTime()) / (1000 * 60 * 60 * 24)));
+        stackedDisplay = `Grace (${gDays}d left)`;
+      } else if (daysRemaining > 0 && sub.status !== 'EXPIRED' && req.tenant.status !== 'EXPIRED') {
+        if (sub.plan?.durationType === 'MINUTES' || msLeft < 24 * 60 * 60 * 1000) {
+          const minsLeft = Math.max(1, Math.ceil(msLeft / 60000));
+          stackedDisplay = minsLeft < 60 ? `${minsLeft} min left` : `${Math.ceil(minsLeft / 60)} hr left`;
+        } else if (sub.stackedPreviousDays && sub.stackedPreviousDays > 0) {
           stackedDisplay = `${sub.stackedPreviousDays}+${sub.planDays || 30} day left`;
-        } else if (daysRemaining > 30) {
-          stackedDisplay = `${daysRemaining - 30}+30 day left`;
         } else {
           stackedDisplay = `${daysRemaining} day left`;
         }
       } else {
-        stackedDisplay = isAutoPayActive ? 'AutoPay Active' : 'Expired';
+        daysRemaining = 0;
+        stackedDisplay = 'Expired';
       }
 
       // Show expiry warning ONLY when AutoPay is NOT active and <= 10 days remain
-      isExpiringSoon = !isAutoPayActive && daysRemaining > 0 && daysRemaining <= 10;
-      isExpired = !isAutoPayActive && daysRemaining <= 0;
+      isExpiringSoon = !isAutoPayActive && !isGracePeriod && daysRemaining > 0 && daysRemaining <= 10;
+      isExpired = !isAutoPayActive && !isGracePeriod && (daysRemaining <= 0 || sub.status === 'EXPIRED' || req.tenant.status === 'EXPIRED');
     }
 
     const statsPayload = {
@@ -531,9 +540,16 @@ exports.getClientStats = async (req, res) => {
             endDate: sub.endDate,
             daysRemaining,
             stackedDisplay,
-            status: isExpired ? 'EXPIRED' : sub.status,
+            status: isGracePeriod ? 'GRACE' : isExpired ? 'EXPIRED' : sub.status,
+            accessState: isGracePeriod ? 'GRACE' : isExpired ? 'EXPIRED' : 'ACTIVE',
             isExpiringSoon,
             isExpired,
+            isGracePeriod,
+            isReadOnly: isGracePeriod || isExpired,
+            graceEndDate: graceEndRaw || null,
+            autoPayStatus: req.tenant.autoPayStatus || 'INACTIVE',
+            autoPayPaymentUrl: req.tenant.autoPayPaymentUrl || '',
+            autoPayFailureReason: req.tenant.autoPayFailureReason || null,
             isAutoPayEnabled: Boolean(req.tenant.isAutoPayEnabled),
             isAutoPayProtected: isAutoPayActive,
           }

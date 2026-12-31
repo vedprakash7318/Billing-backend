@@ -18,8 +18,27 @@ const {
   computeGraceEndDate,
   computeRetentionDate,
   formatISTDate,
+  getISTParts,
   hasValidAutoPayProtection,
 } = require('./istTime');
+
+async function ensureRazorpayPaymentCaptured(razorpay, paymentObj) {
+  if (!paymentObj) return null;
+  if (paymentObj.status === 'captured') return paymentObj;
+  if (paymentObj.status !== 'authorized' || !paymentObj.id || !razorpay?.payments) return paymentObj;
+  try {
+    const cap = await razorpay.payments.capture(
+      paymentObj.id,
+      paymentObj.amount,
+      paymentObj.currency || 'INR'
+    );
+    if (cap?.id) return cap;
+  } catch {
+    // Capture may have completed concurrently; fetch fresh status
+  }
+  const refetched = await razorpay.payments.fetch(paymentObj.id).catch(() => null);
+  return refetched || paymentObj;
+}
 
 const paymentLockSchema = new mongoose.Schema({
   _id: { type: String, required: true },
@@ -86,7 +105,7 @@ function calculateStackedDatesForTenant(existingSub, plan) {
   let baseDate = now;
   let stackedPreviousDays = 0;
 
-  if (existingSub && existingSub.endDate) {
+  if (plan.durationType !== 'MINUTES' && existingSub && existingSub.endDate) {
     const existingEnd = new Date(existingSub.endDate);
     if (existingEnd > now && existingSub.status !== 'EXPIRED' && existingSub.status !== 'GRACE') {
       baseDate = existingEnd;
@@ -166,24 +185,27 @@ async function getOrCreateRazorpayPlan({
       name: `${plan.name} (${cycleLabel})`,
       amount: amountInPaise,
       currency,
-      description: `Auto-renewal for ${plan.name} (${businessName || 'Billing App'})`,
+      description: `Auto-renewal for ${plan.name}`,
     },
     notes: {
       appPlanId: plan._id.toString(),
-      tenantId: tenantId ? tenantId.toString() : '',
+      mode: keyMode,
     },
   });
 
-  await Plan.updateOne(
-    { _id: plan._id },
-    {
-      $set: {
-        razorpayPlanId: created.id,
-        razorpayPlanKeyMode: keyMode,
-        razorpayPlanMeta: metaSig,
-      },
-    }
-  ).catch(() => {});
+  // Never overwrite a saved LIVE Razorpay Plan ID with a local TEST-mode plan ID
+  if (!(keyMode === 'TEST' && plan.razorpayPlanKeyMode === 'LIVE' && plan.razorpayPlanId)) {
+    await Plan.updateOne(
+      { _id: plan._id },
+      {
+        $set: {
+          razorpayPlanId: created.id,
+          razorpayPlanKeyMode: keyMode,
+          razorpayPlanMeta: metaSig,
+        },
+      }
+    ).catch(() => {});
+  }
 
   return created;
 }
@@ -288,17 +310,19 @@ async function activateOneTimeOrderSubscription({
 
   const lockAcquired = await acquirePaymentExecutionLock('PLAN_PURCHASE', razorpayPaymentId);
   if (!lockAcquired) {
-    await sleep(400);
-    const inFlightSub = await Subscription.findOne({
-      tenant: tenantId,
-      transactionRef: razorpayPaymentId,
-    })
-      .populate('plan')
-      .lean();
-    if (inFlightSub) {
-      return { activated: false, alreadyProcessed: true, subscription: inFlightSub };
+    for (let i = 0; i < 4; i++) {
+      await sleep(400);
+      const inFlightSub = await Subscription.findOne({
+        tenant: tenantId,
+        transactionRef: razorpayPaymentId,
+      })
+        .populate('plan')
+        .lean();
+      if (inFlightSub) {
+        return { activated: false, alreadyProcessed: true, subscription: inFlightSub };
+      }
     }
-    return { activated: false, alreadyProcessed: true, reason: 'concurrent_processing' };
+    return { activated: false, alreadyProcessed: true, stillProcessing: true, reason: 'concurrent_processing' };
   }
 
   let subCreated = false;
@@ -336,12 +360,14 @@ async function activateOneTimeOrderSubscription({
       tenant.autoPayPlan &&
       String(tenant.autoPayPlan) === String(plan._id);
 
-    // If switching plans while another Razorpay Subscription mandate exists, cancel old mandate first
+    let cancelledPreviousSub = true;
+    // If switching plans while another Razorpay Subscription mandate exists, cancel old mandate synchronously
     if (tenant.isAutoPayEnabled && !hadActiveSamePlanMandate && tenant.razorpaySubscriptionId) {
       try {
         const { client: rzp } = await getRazorpayClientAndCreds();
         await cancelRazorpaySubscriptionSafely(rzp, tenant.razorpaySubscriptionId, false);
       } catch (cancelErr) {
+        cancelledPreviousSub = false;
         console.warn('Previous Razorpay subscription cancel warning:', cancelErr.message);
       }
     }
@@ -391,13 +417,21 @@ async function activateOneTimeOrderSubscription({
 
     if (!keepAutoPay) {
       const staleSubId = tenant.razorpaySubscriptionId;
-      if (staleSubId && (tenant.autoPayStatus === 'PAYMENT_FAILED' || !hadActiveSamePlanMandate)) {
-        getRazorpayClientAndCreds()
-          .then(({ client }) => cancelRazorpaySubscriptionSafely(client, staleSubId, false))
-          .catch(() => {});
+      let staleCancelled = cancelledPreviousSub;
+      if (staleSubId && !tenant.isAutoPayEnabled && (tenant.autoPayStatus === 'PAYMENT_FAILED' || !hadActiveSamePlanMandate)) {
+        try {
+          const { client } = await getRazorpayClientAndCreds();
+          await cancelRazorpaySubscriptionSafely(client, staleSubId, false);
+          staleCancelled = true;
+        } catch (cancelErr) {
+          staleCancelled = false;
+          console.warn('Stale Razorpay subscription cancel warning:', cancelErr.message);
+        }
       }
       tenant.isAutoPayEnabled = false;
-      tenant.razorpaySubscriptionId = null;
+      if (staleCancelled) {
+        tenant.razorpaySubscriptionId = null;
+      }
       tenant.autoPayPaymentUrl = '';
       if (tenant.autoPayStatus === 'ACTIVE' || tenant.autoPayStatus === 'PAYMENT_FAILED') {
         const wasFailed = tenant.autoPayStatus === 'PAYMENT_FAILED';
@@ -489,13 +523,15 @@ async function fulfillAddOnOrder({
 
   const lockAcquired = await acquirePaymentExecutionLock('BOOSTER_RECHARGE', razorpayPaymentId);
   if (!lockAcquired) {
-    await sleep(400);
-    const existingOrder = await AddOnOrder.findOne({ transactionRef: razorpayPaymentId }).lean();
-    if (existingOrder) {
-      const t = await Tenant.findById(tenantId).lean();
-      return { fulfilled: false, alreadyProcessed: true, addOnOrder: existingOrder, tenant: t };
+    for (let i = 0; i < 4; i++) {
+      await sleep(400);
+      const existingOrder = await AddOnOrder.findOne({ transactionRef: razorpayPaymentId }).lean();
+      if (existingOrder) {
+        const t = await Tenant.findById(tenantId).lean();
+        return { fulfilled: false, alreadyProcessed: true, addOnOrder: existingOrder, tenant: t };
+      }
     }
-    return { fulfilled: false, alreadyProcessed: true, reason: 'concurrent_processing' };
+    return { fulfilled: false, alreadyProcessed: true, stillProcessing: true, reason: 'concurrent_processing' };
   }
 
   let orderCreated = false;
@@ -609,8 +645,22 @@ async function activateAutoPayMandateRecord({
 
   const lockAcquired = await acquirePaymentExecutionLock('AUTOPAY_VERIFICATION', cleanPayId);
   if (!lockAcquired) {
-    await sleep(300);
-    return { activated: true, alreadyProcessed: true };
+    for (let i = 0; i < 4; i++) {
+      await sleep(400);
+      const latestT = await Tenant.findById(tenant._id)
+        .select('autoPayMandateId autoPayNextDebitAt autoPayCycle autoPayStatus razorpaySubscriptionId')
+        .lean();
+      if (latestT?.autoPayStatus === 'ACTIVE' && latestT?.autoPayMandateId) {
+        return {
+          activated: true,
+          alreadyProcessed: true,
+          mandateRef: latestT.autoPayMandateId,
+          nextDebitDate: latestT.autoPayNextDebitAt || new Date(),
+          cycleLabel: latestT.autoPayCycle || formatDurationLabel(plan.autoPayRenewalDurationType || plan.durationType, plan.autoPayRenewalDurationValue || plan.durationValue || 1),
+        };
+      }
+    }
+    return { activated: true, alreadyProcessed: true, mandateRef: resolvedSubId || cleanPayId, nextDebitDate: new Date() };
   }
 
   try {
@@ -639,15 +689,9 @@ async function activateAutoPayMandateRecord({
     const now = new Date();
     const nowSec = Math.floor(now.getTime() / 1000);
     const expiryUnix = currentSub?.endDate ? Math.floor(new Date(currentSub.endDate).getTime() / 1000) : nowSec;
-    const remainingSec = Math.max(0, expiryUnix - nowSec);
     const minPdnLeadSec = billingDurationType !== 'MINUTES' ? 25 * 3600 : 180;
-    const leadSeconds =
-      remainingSec > 3 * 86400
-        ? 86400
-        : remainingSec > 36 * 3600
-          ? Math.min(86400, remainingSec - minPdnLeadSec)
-          : 0;
-    const fallbackNextDebit = new Date(Math.max(nowSec + minPdnLeadSec, expiryUnix - leadSeconds) * 1000);
+    const desiredLeadSec = billingDurationType !== 'MINUTES' ? 86400 : 120;
+    const fallbackNextDebit = new Date(Math.max(nowSec + minPdnLeadSec, expiryUnix - desiredLeadSec) * 1000);
     const effectiveNextDebit = rzpNextDebitAt || fallbackNextDebit;
 
     tenant.isAutoPayEnabled = true;
@@ -675,6 +719,7 @@ async function activateAutoPayMandateRecord({
         autoRenew: true,
         autopayStatus: 'ACTIVE',
         autoPayMandateId: mandateRef,
+        ...(resolvedSubId ? { razorpaySubscriptionId: resolvedSubId } : {}),
         cancelAtCycleEnd: false,
         status: 'ACTIVE',
       });
@@ -752,6 +797,7 @@ async function processAutoPayRenewal({
   amountInPaise = null,
   planId = null,
   razorpayInvoiceId = '',
+  rzpSubChargeAt = null,
   paymentCreatedAt = null,
   source = 'WEBHOOK',
 }) {
@@ -759,6 +805,13 @@ async function processAutoPayRenewal({
 
   const lockAcquired = await acquirePaymentExecutionLock('AUTOPAY_RENEWAL', paymentId);
   if (!lockAcquired) {
+    for (let i = 0; i < 4; i++) {
+      await sleep(400);
+      const doneSub = await Subscription.findOne({ transactionRef: paymentId }).select('_id').lean();
+      if (doneSub) {
+        return { renewed: false, alreadyProcessed: true, subscriptionId: doneSub._id, reason: 'already_processed' };
+      }
+    }
     return { renewed: false, reason: 'already_processing' };
   }
 
@@ -910,6 +963,8 @@ async function processAutoPayRenewal({
       } else {
         tenant.isAutoPayEnabled = true;
         tenant.autoPayStatus = 'ACTIVE';
+        tenant.autoPayRazorpayStatus = 'active';
+        tenant.autoPayNextDebitAt = rzpSubChargeAt || endDate;
         tenant.autoPayFailureReason = null;
       }
       tenant.autoPayPaymentUrl = '';
@@ -1049,14 +1104,35 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
     for (let inv of items) {
       if (inv?.id) knownInvIds.add(String(inv.id));
       if (inv?.order_id) knownSubOrderIds.add(String(inv.order_id));
-      if (isAddonOnlyInvoice(inv)) continue;
 
-      if ((!inv.payment_id || !inv.order_id) && inv.id) {
+      // On ₹1 plans without pre-expanded line_items, fetch full invoice first so we never mistake ₹1 verification addon for cycle debit
+      const needsLineItemFetch =
+        inv.id &&
+        ((!inv.payment_id || !inv.order_id) ||
+          (subPlanPrice <= 1 && (!Array.isArray(inv.line_items) || inv.line_items.length === 0) && !inv.billing_start && !inv.billing_end));
+      if (needsLineItemFetch) {
         const fullInv = await razorpay.invoices.fetch(inv.id).catch(() => null);
         if (fullInv) inv = fullInv;
         if (inv?.id) knownInvIds.add(String(inv.id));
         if (inv?.order_id) knownSubOrderIds.add(String(inv.order_id));
-        if (isAddonOnlyInvoice(inv)) continue;
+      }
+
+      if (isAddonOnlyInvoice(inv)) {
+        // Capture any sitting authorized verification charge so ₹1 mandates never auto-refund uncaptured after 4 days!
+        if (inv.payment_id && inv.status !== 'paid') {
+          const authInvPay = await razorpay.payments.fetch(inv.payment_id).catch(() => null);
+          if (authInvPay?.status === 'authorized') {
+            await ensureRazorpayPaymentCaptured(razorpay, authInvPay);
+          }
+        } else if (inv.order_id && inv.status !== 'paid') {
+          const ordPays = await razorpay.orders.fetchPayments(inv.order_id).catch(() => null);
+          for (const ap of ordPays?.items || []) {
+            if (ap.status === 'authorized') {
+              await ensureRazorpayPaymentCaptured(razorpay, ap);
+            }
+          }
+        }
+        continue;
       }
 
       let payId = inv.payment_id || '';
@@ -1075,16 +1151,8 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         if (!capturedPay) {
           const authPay = (ordPays?.items || []).find((p) => p.status === 'authorized');
           if (authPay?.id) {
-            try {
-              capturedPay = await razorpay.payments.capture(
-                authPay.id,
-                authPay.amount,
-                authPay.currency || 'INR'
-              );
-            } catch {
-              const refetched = await razorpay.payments.fetch(authPay.id).catch(() => null);
-              if (refetched?.status === 'captured') capturedPay = refetched;
-            }
+            const capRes = await ensureRazorpayPaymentCaptured(razorpay, authPay);
+            if (capRes?.status === 'captured') capturedPay = capRes;
           }
         }
         if (capturedPay?.id) {
@@ -1099,13 +1167,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         }
       } else if (inv.payment_id && inv.status !== 'paid') {
         let pObj = await razorpay.payments.fetch(inv.payment_id).catch(() => null);
-        if (pObj?.status === 'authorized') {
-          try {
-            pObj = await razorpay.payments.capture(pObj.id, pObj.amount, pObj.currency || 'INR');
-          } catch {
-            pObj = await razorpay.payments.fetch(inv.payment_id).catch(() => pObj);
-          }
-        }
+        pObj = await ensureRazorpayPaymentCaptured(razorpay, pObj);
         if (pObj?.status === 'captured') {
           payId = pObj.id;
           paidAmount = pObj.amount || paidAmount;
@@ -1117,7 +1179,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       }
 
       if (!payId || (inv.status !== 'paid' && !capturedFound)) {
-        if (invHasFailedAttempt) latestPlanInvoiceFailed = true;
+        latestPlanInvoiceFailed = invHasFailedAttempt;
         continue;
       }
 
@@ -1129,11 +1191,14 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         amountInPaise: paidAmount,
         planId: tenant.autoPayPlan || tenant.currentSubscription?.plan?._id || tenant.currentSubscription?.plan,
         razorpayInvoiceId: inv.id || '',
+        rzpSubChargeAt: nextDebitAt,
         paymentCreatedAt: payCreatedAt,
         source: 'RAZORPAY_SYNC',
       });
       if (res.renewed) {
         renewedAny = true;
+        latestPlanInvoiceFailed = false;
+      } else if (res.alreadyProcessed) {
         latestPlanInvoiceFailed = false;
       }
     }
@@ -1174,6 +1239,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
             amountInPaise: p.amount,
             planId: p.notes?.planId || tenant.autoPayPlan || tenant.currentSubscription?.plan?._id || tenant.currentSubscription?.plan,
             razorpayInvoiceId: p.invoice_id || '',
+            rzpSubChargeAt: nextDebitAt,
             paymentCreatedAt: p.created_at ? new Date(Number(p.created_at) * 1000) : null,
             source: 'RAZORPAY_SYNC',
           });
@@ -1194,8 +1260,8 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       ).catch(() => {});
     }
 
-    // Handle Razorpay Subscription failure states: pending (retry scheduled), halted, cancelled, paused
-    if (!renewedAny && rzpSub && ['pending', 'cancelled', 'halted', 'paused'].includes(rzpSub.status)) {
+    // Handle Razorpay Subscription non-active lifecycle states: pending (retry scheduled), halted, cancelled, paused, completed
+    if (!renewedAny && rzpSub && ['pending', 'cancelled', 'halted', 'paused', 'completed'].includes(rzpSub.status)) {
       const nextStatus =
         rzpSub.status === 'pending' || rzpSub.status === 'halted'
           ? 'PAYMENT_FAILED'
@@ -1203,6 +1269,16 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
             ? 'PAUSED'
             : 'CANCELLED';
 
+      const alreadySettledTerminal =
+        ['cancelled', 'completed'].includes(rzpSub.status) &&
+        !tenant.isAutoPayEnabled &&
+        ['CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus) &&
+        tenant.autoPayRazorpayStatus === rzpSubStatus &&
+        ['EXPIRED', 'GRACE'].includes(tenant.status) &&
+        tenant.currentSubscription?.endDate &&
+        new Date(tenant.currentSubscription.endDate) <= new Date();
+
+      if (!alreadySettledTerminal) {
       // Extract detailed failure reason & exact Razorpay timestamp from latest failed recurring invoice/payment
       let failureDetail = `Razorpay subscription status is ${rzpSub.status}`;
       let failedPaymentId = '';
@@ -1306,7 +1382,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       // Record failed attempt once so Super Admin sees the failure clearly (with exact Razorpay timestamp)
       if (rzpSub.status === 'pending' || rzpSub.status === 'halted') {
         const placeholderKey = latestPlanInv?.id ? `inv_fail_${latestPlanInv.id}` : '';
-        const dedupKey = failedPaymentId || placeholderKey || `sub_fail_${tenant.razorpaySubscriptionId}_${new Date().toISOString().slice(0, 10)}`;
+        const dedupKey = failedPaymentId || placeholderKey || `sub_fail_${tenant.razorpaySubscriptionId}_${getISTParts(new Date()).dateKey}`;
         if (failedPaymentId && placeholderKey) {
           await PaymentRecord.deleteOne({
             tenant: tenant._id,
@@ -1366,6 +1442,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       await cache.del(`sub_overview_${tenant._id}`);
       await cache.del(`stats_${tenant._id}`);
       await invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner);
+      }
     } else if (!renewedAny && rzpSub && ['active', 'authenticated', 'created'].includes(rzpSub.status)) {
       const subObj = tenant.currentSubscription;
       const nowTime = new Date();
@@ -1527,15 +1604,9 @@ async function reconcileTenantPendingPayments(
 
     let settledPay = captured || null;
     if (!settledPay && authorized) {
-      if (inferredType === 'AUTOPAY_VERIFICATION') {
-        settledPay = authorized;
-      } else {
-        try {
-          settledPay = await razorpay.payments.capture(authorized.id, authorized.amount, authorized.currency || 'INR');
-        } catch {
-          const refetched = await razorpay.payments.fetch(authorized.id).catch(() => null);
-          if (refetched?.status === 'captured') settledPay = refetched;
-        }
+      settledPay = await ensureRazorpayPaymentCaptured(razorpay, authorized);
+      if (settledPay && settledPay.status !== 'captured' && inferredType !== 'AUTOPAY_VERIFICATION') {
+        settledPay = null;
       }
     }
 
@@ -1723,7 +1794,10 @@ async function reconcileTenantPendingPayments(
         }
       }
 
-      if (authPay || (rzpSub && ['authenticated', 'active'].includes(rzpSub.status))) {
+      if (authPay?.status === 'authorized') {
+        authPay = await ensureRazorpayPaymentCaptured(razorpay, authPay);
+      }
+      if ((authPay && authPay.status === 'captured') || (rzpSub && ['authenticated', 'active'].includes(rzpSub.status))) {
         const planId = rzpSub?.notes?.planId || draft.plan || tenant.currentSubscription?.plan?._id;
         const plan = planId ? await Plan.findById(planId) : null;
         const alreadyNewerMandate =
@@ -2142,8 +2216,11 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
     }
   }
 
-  for (const p of resolvedPayments) {
-    if (p.status !== 'captured') continue;
+  for (let p of resolvedPayments) {
+    if (p.status === 'authorized') {
+      p = await ensureRazorpayPaymentCaptured(razorpay, p);
+    }
+    if (!p || p.status !== 'captured') continue;
     const notes = p.notes || {};
     const methodLabel = formatPaymentMethodFromRazorpay(p, 'RAZORPAY');
     if (notes.packId) {
@@ -2161,6 +2238,44 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
       continue;
     }
 
+    if (p.invoice_id) {
+      const inv = await razorpay.invoices.fetch(p.invoice_id).catch(() => null);
+      if (inv && isAddonOnlyRazorpayInvoice(inv, tenant.autoPayAmount || 0)) {
+        const authPlanId = notes.planId || tenant.autoPayPlan || tenant.currentSubscription?.plan?._id;
+        const authPlan = authPlanId ? await Plan.findById(authPlanId) : null;
+        if (authPlan) {
+          const res = await activateAutoPayMandateRecord({
+            tenant,
+            plan: authPlan,
+            cleanPayId: p.id,
+            resolvedOrderId: p.order_id || orderId || '',
+            resolvedSubId: inv.subscription_id || p.subscription_id || tenant.razorpaySubscriptionId || '',
+            paidAmountRupees: Math.max(1, Math.round(Number(p.amount || 100) / 100)),
+            resolvedMethod: methodLabel,
+            verifiedVia: 'ADMIN_RECONCILE',
+            performedByName: performedBy,
+          });
+          actions.push({ step: 'reconcile_mandate_auth_payment', paymentId: p.id, ...res });
+        }
+        continue;
+      }
+      if (inv && (inv.billing_start || inv.subscription_id)) {
+        const res = await processAutoPayRenewal({
+          tenantId: tenant._id,
+          subId: inv.subscription_id || p.subscription_id || tenant.razorpaySubscriptionId || null,
+          paymentId: p.id,
+          orderId: p.order_id || orderId || '',
+          amountInPaise: p.amount,
+          planId: notes.planId || tenant.autoPayPlan || tenant.currentSubscription?.plan?._id,
+          razorpayInvoiceId: inv.id || p.invoice_id,
+          paymentCreatedAt: p.created_at ? new Date(Number(p.created_at) * 1000) : null,
+          source: 'ADMIN_RECONCILE',
+        });
+        actions.push({ step: 'reconcile_renewal_payment', paymentId: p.id, ...res });
+        continue;
+      }
+    }
+
     if (notes.type === 'UPI_AUTOPAY_MANDATE' || (notes.authAmount === '1' && Number(p.amount) === 100 && !p.invoice_id)) {
       const authPlanId = notes.planId || tenant.currentSubscription?.plan?._id;
       const authPlan = authPlanId ? await Plan.findById(authPlanId) : null;
@@ -2170,7 +2285,7 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
           plan: authPlan,
           cleanPayId: p.id,
           resolvedOrderId: p.order_id || orderId || '',
-          resolvedSubId: '',
+          resolvedSubId: p.subscription_id || '',
           paidAmountRupees: Math.max(1, Math.round(Number(p.amount || 100) / 100)),
           resolvedMethod: methodLabel,
           verifiedVia: 'ADMIN_RECONCILE',
@@ -2194,15 +2309,16 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
         paymentMethodLabel: methodLabel,
       });
       actions.push({ step: 'reconcile_order_payment', paymentId: p.id, ...res });
-    } else if (notes.type === 'AUTOPAY_RENEWAL' || (p.invoice_id && tenant.razorpaySubscriptionId)) {
+    } else if (notes.type === 'AUTOPAY_RENEWAL' || p.subscription_id || (p.invoice_id && tenant.razorpaySubscriptionId)) {
       const res = await processAutoPayRenewal({
         tenantId: tenant._id,
-        subId: tenant.razorpaySubscriptionId || null,
+        subId: p.subscription_id || tenant.razorpaySubscriptionId || null,
         paymentId: p.id,
         orderId: p.order_id || orderId || '',
         amountInPaise: p.amount,
         planId: targetPlanId,
         razorpayInvoiceId: p.invoice_id || '',
+        paymentCreatedAt: p.created_at ? new Date(Number(p.created_at) * 1000) : null,
         source: 'ADMIN_RECONCILE',
       });
       actions.push({ step: 'reconcile_renewal_payment', paymentId: p.id, ...res });

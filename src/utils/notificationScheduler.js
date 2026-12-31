@@ -43,10 +43,18 @@ async function sendReminderStageOnce({
     return { skipped: true, reason: 'already_sent' };
   }
 
-  // Claim lock atomically (clean any stale FAILED attempt first, then push SENDING)
+  // Claim lock atomically (clean any stale FAILED attempt or >5m crashed SENDING lock first, then push SENDING)
+  const staleSendingCutoff = new Date(Date.now() - 5 * 60 * 1000);
   await Subscription.updateOne(
     { _id: subId },
-    { $pull: { reminderLogs: { stage, status: 'FAILED' } } }
+    {
+      $pull: {
+        reminderLogs: {
+          stage,
+          $or: [{ status: 'FAILED' }, { status: 'SENDING', lastAttemptAt: { $lte: staleSendingCutoff } }],
+        },
+      },
+    }
   );
 
   const claimRes = await Subscription.updateOne(
@@ -59,9 +67,11 @@ async function sendReminderStageOnce({
         reminderLogs: {
           stage,
           sentAt: new Date(),
-          channel: 'EMAIL',
+          lastAttemptAt: new Date(),
+          attempts: 1,
           status: 'SENDING',
-          error: '',
+          lastError: '',
+          timezone: 'Asia/Kolkata',
         },
       },
     }
@@ -79,7 +89,8 @@ async function sendReminderStageOnce({
       const updateSet = {
         'reminderLogs.$.status': 'SENT',
         'reminderLogs.$.sentAt': new Date(),
-        'reminderLogs.$.error': '',
+        'reminderLogs.$.lastAttemptAt': new Date(),
+        'reminderLogs.$.lastError': '',
         lastReminderSentAt: new Date(),
       };
       if (legacyField) {
@@ -98,11 +109,12 @@ async function sendReminderStageOnce({
         $set: {
           'reminderLogs.$.status': 'FAILED',
           'reminderLogs.$.sentAt': new Date(),
-          'reminderLogs.$.error': result?.error || result?.reason || 'Email delivery failed',
+          'reminderLogs.$.lastAttemptAt': new Date(),
+          'reminderLogs.$.lastError': result?.error || result?.reason || 'Email delivery failed',
         },
       }
     );
-    return { sent: false, stage, error: result?.error || 'Email send failed' };
+    return { sent: false, stage, error: result?.error || result?.reason || 'Email send failed' };
   } catch (err) {
     await Subscription.updateOne(
       { _id: subId, 'reminderLogs.stage': stage, 'reminderLogs.status': 'SENDING' },
@@ -110,7 +122,8 @@ async function sendReminderStageOnce({
         $set: {
           'reminderLogs.$.status': 'FAILED',
           'reminderLogs.$.sentAt': new Date(),
-          'reminderLogs.$.error': err.message || 'Unhandled email error',
+          'reminderLogs.$.lastAttemptAt': new Date(),
+          'reminderLogs.$.lastError': err.message || 'Unhandled email error',
         },
       }
     );
@@ -257,10 +270,14 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
             ]);
           }
 
-          // ~24 hours pre-debit reminder (separate from bank/Razorpay PDN)
+          // ~24 hours pre-debit reminder (based on scheduled debit timestamp when available)
+          const debitTarget = freshFlags?.autoPayNextDebitAt || tenant.autoPayNextDebitAt || sub.endDate;
+          const debitMsLeft = debitTarget ? new Date(debitTarget).getTime() - now.getTime() : msLeft;
+          const debitDaysLeftIST = getISTCalendarDaysRemaining(debitTarget, now);
           if (
-            msLeft > 0 &&
-            (msLeft <= AUTOPAY_PRE_DEBIT_WINDOW_MS || daysLeftIST === 1) &&
+            sub.plan?.durationType !== 'MINUTES' &&
+            debitMsLeft > 0 &&
+            (debitMsLeft <= AUTOPAY_PRE_DEBIT_WINDOW_MS || debitDaysLeftIST === 1) &&
             toEmail
           ) {
             const res = await sendReminderStageOnce({
@@ -275,7 +292,7 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
                   businessName: tenant.businessName,
                   planName,
                   amount: sub.plan?.price || tenant.autoPayAmount || sub.amountPaid || 0,
-                  debitDate: sub.endDate,
+                  debitDate: debitTarget,
                   method: tenant.autoPayMethod,
                   mandateId: tenant.autoPayMandateId,
                 }),
@@ -328,6 +345,7 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
                 ownerName,
                 businessName: tenant.businessName,
                 planName,
+                amount: sub.plan?.price || sub.amountPaid || 0,
                 endDate: sub.endDate,
                 graceEndDate,
                 stage,
@@ -376,6 +394,7 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
                 ownerName,
                 businessName: tenant.businessName,
                 planName,
+                amount: sub.plan?.price || sub.amountPaid || 0,
                 endDate: sub.endDate,
                 graceEndDate,
                 stage: 'EXPIRY_DAY',
@@ -394,6 +413,7 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
                 ownerName,
                 businessName: tenant.businessName,
                 planName,
+                amount: sub.plan?.price || sub.amountPaid || 0,
                 endDate: sub.endDate,
                 graceEndDate,
                 stage: 'GRACE_ACTIVE',
@@ -424,22 +444,25 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
       }
 
       if (toEmail) {
+        const postExpiryStage = graceEndDate ? 'GRACE_END' : 'EXPIRY_DAY';
         const endRes = await sendReminderStageOnce({
           subId: sub._id,
-          stage: 'GRACE_END',
+          stage: postExpiryStage,
           email: toEmail,
+          legacyField: postExpiryStage === 'EXPIRY_DAY' ? 'expiredEmailSentAt' : null,
           sendFn: () =>
             sendOneTimeRenewalReminderEmail({
               toEmail,
               ownerName,
               businessName: tenant.businessName,
               planName,
+              amount: sub.plan?.price || sub.amountPaid || 0,
               endDate: sub.endDate,
               graceEndDate,
-              stage: 'GRACE_END',
+              stage: postExpiryStage,
             }),
         });
-        if (endRes.sent) summary.oneTimeReminders.GRACE_END += 1;
+        if (endRes.sent) summary.oneTimeReminders[postExpiryStage] += 1;
         else if (endRes.sent === false) summary.failedEmails += 1;
       }
     }

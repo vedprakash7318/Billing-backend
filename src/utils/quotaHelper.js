@@ -8,69 +8,98 @@ const cache = require('./cache');
  * Total balance is always: Plan Balance + Booster Balance
  */
 async function deductMessageQuota(tenantId, type) {
-  const tenant = await Tenant.findById(tenantId);
-  if (!tenant) throw new Error('Store tenant not found');
-
-  let deductedFrom = 'NONE';
-  let newTotal = 0;
-
-  if (type === 'SMS') {
-    const totalAvail = (tenant.smsBalance || 0);
-    if (totalAvail <= 0) {
-      throw new Error('Insufficient SMS credit balance');
-    }
-
-    if ((tenant.smsPlanBalance || 0) > 0) {
-      tenant.smsPlanBalance = Math.max(0, tenant.smsPlanBalance - 1);
-      deductedFrom = 'PLAN';
-    } else if ((tenant.smsBoosterBalance || 0) > 0) {
-      tenant.smsBoosterBalance = Math.max(0, tenant.smsBoosterBalance - 1);
-      deductedFrom = 'BOOSTER';
-    } else {
-      // Fallback if legacy numbers weren't split
-      tenant.smsBalance = Math.max(0, tenant.smsBalance - 1);
-      deductedFrom = 'LEGACY';
-    }
-
-    // Always keep total in sync
-    tenant.smsBalance = Math.max(0, (tenant.smsPlanBalance || 0) + (tenant.smsBoosterBalance || 0));
-    newTotal = tenant.smsBalance;
-  } else if (type === 'WHATSAPP') {
-    const totalAvail = (tenant.whatsAppBalance || 0);
-    if (totalAvail <= 0) {
-      throw new Error('Insufficient WhatsApp credit balance');
-    }
-
-    if ((tenant.whatsAppPlanBalance || 0) > 0) {
-      tenant.whatsAppPlanBalance = Math.max(0, tenant.whatsAppPlanBalance - 1);
-      deductedFrom = 'PLAN';
-    } else if ((tenant.whatsAppBoosterBalance || 0) > 0) {
-      tenant.whatsAppBoosterBalance = Math.max(0, tenant.whatsAppBoosterBalance - 1);
-      deductedFrom = 'BOOSTER';
-    } else {
-      // Fallback if legacy numbers weren't split
-      tenant.whatsAppBalance = Math.max(0, tenant.whatsAppBalance - 1);
-      deductedFrom = 'LEGACY';
-    }
-
-    // Always keep total in sync
-    tenant.whatsAppBalance = Math.max(0, (tenant.whatsAppPlanBalance || 0) + (tenant.whatsAppBoosterBalance || 0));
-    newTotal = tenant.whatsAppBalance;
+  if (type !== 'SMS' && type !== 'WHATSAPP') {
+    throw new Error('Invalid message quota type');
   }
 
-  await tenant.save();
+  const isSms = type === 'SMS';
+  const planField = isSms ? 'smsPlanBalance' : 'whatsAppPlanBalance';
+  const boosterField = isSms ? 'smsBoosterBalance' : 'whatsAppBoosterBalance';
+  const totalField = isSms ? 'smsBalance' : 'whatsAppBalance';
+  const label = isSms ? 'SMS' : 'WhatsApp';
+
+  let deductedFrom = 'NONE';
+  // 1st priority: atomically deduct from expiring Plan quota
+  let updatedTenant = await Tenant.findOneAndUpdate(
+    { _id: tenantId, [planField]: { $gte: 1 } },
+    [
+      {
+        $set: {
+          [planField]: { $max: [0, { $subtract: [{ $ifNull: [`$${planField}`, 0] }, 1] }] },
+          [totalField]: {
+            $max: [
+              0,
+              {
+                $add: [
+                  { $max: [0, { $subtract: [{ $ifNull: [`$${planField}`, 0] }, 1] }] },
+                  { $ifNull: [`$${boosterField}`, 0] },
+                ],
+              },
+            ],
+          },
+        },
+      },
+    ],
+    { new: true }
+  );
+  if (updatedTenant) {
+    deductedFrom = 'PLAN';
+  } else {
+    // 2nd priority: atomically deduct from lifetime Booster quota
+    updatedTenant = await Tenant.findOneAndUpdate(
+      { _id: tenantId, [boosterField]: { $gte: 1 } },
+      [
+        {
+          $set: {
+            [boosterField]: { $max: [0, { $subtract: [{ $ifNull: [`$${boosterField}`, 0] }, 1] }] },
+            [totalField]: {
+              $max: [
+                0,
+                {
+                  $add: [
+                    { $ifNull: [`$${planField}`, 0] },
+                    { $max: [0, { $subtract: [{ $ifNull: [`$${boosterField}`, 0] }, 1] }] },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      ],
+      { new: true }
+    );
+    if (updatedTenant) {
+      deductedFrom = 'BOOSTER';
+    } else {
+      // Fallback for legacy flat totals without plan/booster breakdown
+      updatedTenant = await Tenant.findOneAndUpdate(
+        { _id: tenantId, [totalField]: { $gte: 1 } },
+        { $inc: { [totalField]: -1 } },
+        { new: true }
+      );
+      if (updatedTenant) deductedFrom = 'LEGACY';
+    }
+  }
+
+  if (!updatedTenant) {
+    const exists = await Tenant.exists({ _id: tenantId });
+    if (!exists) throw new Error('Store tenant not found');
+    throw new Error(`Insufficient ${label} credit balance`);
+  }
+
+  const newTotal = updatedTenant[totalField] || 0;
   await cache.del(`sub_overview_${tenantId}`);
-  await cache.delPattern(`*${tenantId}*`);
+  await cache.del(`stats_${tenantId}`);
 
   return {
     success: true,
     deductedFrom,
     type,
     newTotal,
-    smsPlanBalance: tenant.smsPlanBalance,
-    smsBoosterBalance: tenant.smsBoosterBalance,
-    whatsAppPlanBalance: tenant.whatsAppPlanBalance,
-    whatsAppBoosterBalance: tenant.whatsAppBoosterBalance,
+    smsPlanBalance: updatedTenant.smsPlanBalance,
+    smsBoosterBalance: updatedTenant.smsBoosterBalance,
+    whatsAppPlanBalance: updatedTenant.whatsAppPlanBalance,
+    whatsAppBoosterBalance: updatedTenant.whatsAppBoosterBalance,
   };
 }
 

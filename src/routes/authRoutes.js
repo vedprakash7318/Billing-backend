@@ -4,7 +4,7 @@ const fs = require('fs');
 const multer = require('multer');
 const router = express.Router();
 const authController = require('../controllers/authController');
-const { verifyToken, requireStoreOwner, attachTenant } = require('../middleware/auth');
+const { verifyToken, requireStoreOwner, attachTenant, requireActiveSubscription } = require('../middleware/auth');
 
 const logosDir = path.join(__dirname, '../../uploads/logos');
 fs.mkdirSync(logosDir, { recursive: true });
@@ -57,7 +57,7 @@ router.post('/admin/login', authController.clientAdminLogin);
 router.get('/me', verifyToken, authController.getMe);
 router.get('/profile', verifyToken, authController.getProfile);
 router.put('/profile', verifyToken, authController.updateProfile);
-router.post('/profile/logo', verifyToken, requireStoreOwner, attachTenant, handleLogoUpload, authController.uploadStoreLogo);
-router.delete('/profile/logo', verifyToken, requireStoreOwner, attachTenant, authController.deleteStoreLogo);
+router.post('/profile/logo', verifyToken, requireStoreOwner, attachTenant, requireActiveSubscription, handleLogoUpload, authController.uploadStoreLogo);
+router.delete('/profile/logo', verifyToken, requireStoreOwner, attachTenant, requireActiveSubscription, authController.deleteStoreLogo);
 
 module.exports = router;

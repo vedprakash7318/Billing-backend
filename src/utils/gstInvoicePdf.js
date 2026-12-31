@@ -32,7 +32,7 @@ async function generateUniqueSaasInvoiceNumber(dateInput = new Date()) {
  */
 function computeGstBreakdown(totalAmount, customerState = '', customerGstin = '') {
   const gross = Math.max(0, Number(totalAmount) || 0);
-  const hasGst = Boolean(SUPPLIER_GSTIN || (customerGstin && String(customerGstin).trim()));
+  const hasGst = Boolean(SUPPLIER_GSTIN);
   if (!hasGst || gross <= 0) {
     return {
       hasGst: false,
@@ -128,7 +128,7 @@ function buildSaasGstInvoicePdfBuffer(details) {
     lines.push(`0.75 w 0.8 0.83 0.88 RG ${x1} ${y1} m ${x2} ${y2} l S`);
   };
 
-  const hasGst = Boolean(SUPPLIER_GSTIN || (customerGstin && String(customerGstin).trim()));
+  const hasGst = Boolean(SUPPLIER_GSTIN);
 
   // Header Banner
   lines.push('0.05 0.18 0.45 rg 40 735 515 70 re f');
@@ -166,13 +166,18 @@ function buildSaasGstInvoicePdfBuffer(details) {
   if (startDate || endDate) {
     addText(45, 603, 9, `Validity: ${formatISTDate(startDate)} to ${formatISTDate(endDate)}`, false);
   }
-  if (razorpayPaymentId) {
+  if (razorpayPaymentId && razorpayOrderId) {
     addText(45, 588, 9, `Payment ID: ${razorpayPaymentId}`, false);
-  }
-  if (razorpaySubscriptionId) {
-    addText(260, 588, 9, `Razorpay Sub ID: ${razorpaySubscriptionId}`, false);
-  } else if (razorpayOrderId) {
-    addText(260, 588, 9, `Razorpay Order ID: ${razorpayOrderId}`, false);
+    addText(260, 588, 9, razorpaySubscriptionId ? `Sub ID: ${razorpaySubscriptionId} | Ord: ${razorpayOrderId}` : `Order ID: ${razorpayOrderId}`, false);
+  } else {
+    if (razorpayPaymentId) {
+      addText(45, 588, 9, `Payment ID: ${razorpayPaymentId}`, false);
+    }
+    if (razorpaySubscriptionId) {
+      addText(260, 588, 9, `Razorpay Sub ID: ${razorpaySubscriptionId}`, false);
+    } else if (razorpayOrderId) {
+      addText(260, 588, 9, `Razorpay Order ID: ${razorpayOrderId}`, false);
+    }
   }
 
   addLine(40, 572, 555, 572);
@@ -268,28 +273,33 @@ async function ensureGstInvoiceForPayment(paymentRecord, { tenant = null, subscr
   const invoiceDate = paymentRecord.invoiceDate || paymentRecord.createdAt || new Date();
 
   if (!invoiceNumber) {
-    invoiceNumber = await generateUniqueSaasInvoiceNumber(invoiceDate);
-    await PaymentRecord.updateOne(
-      { _id: paymentRecord._id, invoiceNumber: { $in: ['', null] } },
-      {
-        $set: {
-          invoiceNumber,
-          subtotalAmount: gst.subtotalAmount,
-          gstRate: gst.gstRate,
-          gstAmount: gst.gstAmount,
-          cgstAmount: gst.cgstAmount,
-          sgstAmount: gst.sgstAmount,
-          igstAmount: gst.igstAmount,
-          customerGstin: tenant?.gstin || '',
-          billingCycleLabel: paymentRecord.cycleLabel || plan?.durationType || '',
-          invoiceDate,
-          invoiceGeneratedAt: new Date(),
-        },
+    const existingDoc = await PaymentRecord.findById(paymentRecord._id).select('invoiceNumber').lean();
+    if (existingDoc?.invoiceNumber) {
+      invoiceNumber = existingDoc.invoiceNumber;
+    } else {
+      invoiceNumber = await generateUniqueSaasInvoiceNumber(invoiceDate);
+      await PaymentRecord.updateOne(
+        { _id: paymentRecord._id, invoiceNumber: { $in: ['', null] } },
+        {
+          $set: {
+            invoiceNumber,
+            subtotalAmount: gst.subtotalAmount,
+            gstRate: gst.gstRate,
+            gstAmount: gst.gstAmount,
+            cgstAmount: gst.cgstAmount,
+            sgstAmount: gst.sgstAmount,
+            igstAmount: gst.igstAmount,
+            customerGstin: tenant?.gstin || '',
+            billingCycleLabel: paymentRecord.cycleLabel || plan?.durationType || '',
+            invoiceDate,
+            invoiceGeneratedAt: new Date(),
+          },
+        }
+      );
+      const reloaded = await PaymentRecord.findById(paymentRecord._id).lean();
+      if (reloaded?.invoiceNumber) {
+        invoiceNumber = reloaded.invoiceNumber;
       }
-    );
-    const reloaded = await PaymentRecord.findById(paymentRecord._id).lean();
-    if (reloaded?.invoiceNumber) {
-      invoiceNumber = reloaded.invoiceNumber;
     }
   }
 

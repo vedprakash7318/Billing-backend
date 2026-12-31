@@ -3,7 +3,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const GRACE_PERIOD_DAYS = Math.max(0, Number(process.env.GRACE_PERIOD_DAYS) || 0);
 const DATA_RETENTION_DAYS = Math.max(90, Number(process.env.DATA_RETENTION_DAYS) || 90);
 const AUTOPAY_MULTI_DAY_BUFFER_MS = 30 * 60 * 60 * 1000; // Covers Razorpay PDN + T+25h UPI AutoPay execution window past max(endDate, autoPayNextDebitAt) while zero failures exist
-const AUTOPAY_MINUTES_BUFFER_MS = 0;
+const AUTOPAY_MINUTES_BUFFER_MS = 5 * 60 * 1000; // Covers 180s minimum lead + settlement check on MINUTES test plans while active & unfailed
 
 function getAutoPayBufferMs(durationType) {
   return durationType === 'MINUTES' ? AUTOPAY_MINUTES_BUFFER_MS : AUTOPAY_MULTI_DAY_BUFFER_MS;
@@ -39,10 +39,9 @@ function hasValidAutoPayProtection(tenant, sub, now = new Date()) {
   if (!sub.endDate) return true;
   const endMs = new Date(sub.endDate).getTime();
   if (now.getTime() <= endMs) return true;
-  if (sub.plan?.durationType === 'MINUTES') return false;
   const nextDebitMs = tenant.autoPayNextDebitAt ? new Date(tenant.autoPayNextDebitAt).getTime() : 0;
   const scheduledBaseMs = Math.max(endMs, Number.isFinite(nextDebitMs) ? nextDebitMs : 0);
-  return now.getTime() <= scheduledBaseMs + AUTOPAY_MULTI_DAY_BUFFER_MS;
+  return now.getTime() <= scheduledBaseMs + getAutoPayBufferMs(sub.plan?.durationType);
 }
 
 function getISTParts(dateInput = new Date()) {
@@ -109,6 +108,13 @@ function formatISTDateTime(dateInput) {
   })} IST`;
 }
 
+function getISTDayBounds(dateInput = new Date()) {
+  const { dateKey } = getISTParts(dateInput);
+  const start = new Date(`${dateKey}T00:00:00.000+05:30`);
+  const end = new Date(`${dateKey}T23:59:59.999+05:30`);
+  return { dateKey, start, end };
+}
+
 function computeGraceEndDate(endDate, durationTypeOrGraceDays = null, explicitGraceDays = null) {
   const days =
     typeof explicitGraceDays === 'number'
@@ -137,6 +143,7 @@ module.exports = {
   hasValidAutoPayProtection,
   getISTParts,
   getISTCalendarDaysRemaining,
+  getISTDayBounds,
   formatISTDate,
   formatISTDateTime,
   computeGraceEndDate,

@@ -316,8 +316,24 @@ exports.updateProfile = async (req, res) => {
         tenant = sanitizeTenantForStaff(rawTenant);
       }
     } else if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') {
-      tenant = await Tenant.findOne({ owner: user._id });
+      tenant = await Tenant.findOne({ owner: user._id }).populate({ path: 'currentSubscription', populate: { path: 'plan' } });
       if (tenant) {
+        const { hasValidAutoPayProtection } = require('../utils/istTime');
+        const hasStoreMutation =
+          businessName !== undefined ||
+          address !== undefined ||
+          city !== undefined ||
+          state !== undefined ||
+          pincode !== undefined ||
+          gstin !== undefined ||
+          logo !== undefined;
+        const apProtected = hasValidAutoPayProtection(tenant, tenant.currentSubscription, new Date());
+        if (hasStoreMutation && (tenant.status === 'SUSPENDED' || (!apProtected && ['EXPIRED', 'GRACE'].includes(tenant.status)))) {
+          return res.status(403).json({
+            success: false,
+            error: 'Store settings cannot be modified while account is in Read-Only/Expired/Suspended state.',
+          });
+        }
         if (businessName && businessName.trim()) tenant.businessName = businessName.trim();
         if (address !== undefined) tenant.address = address.trim();
         if (city !== undefined) tenant.city = city.trim();

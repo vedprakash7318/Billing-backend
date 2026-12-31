@@ -5,7 +5,7 @@ const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const AddOnOrder = require('../models/AddOnOrder');
 
-let historicalSynced = false;
+let lastHistoricalSyncAt = 0;
 
 function escapeRegex(text) {
   if (!text) return '';
@@ -13,7 +13,7 @@ function escapeRegex(text) {
 }
 
 async function ensureHistoricalPaymentsSynced() {
-  if (historicalSynced) return;
+  if (Date.now() - lastHistoricalSyncAt < 60 * 1000) return;
   try {
     const [paidSubs, paidAddOns] = await Promise.all([
       Subscription.find({ amountPaid: { $gt: 0 }, paymentStatus: 'PAID' })
@@ -107,7 +107,7 @@ async function ensureHistoricalPaymentsSynced() {
       });
     }
 
-    historicalSynced = true;
+    lastHistoricalSyncAt = Date.now();
   } catch (err) {
     console.warn('Historical payment sync warning:', err.message);
   }
@@ -243,7 +243,7 @@ exports.getAutoPayUsers = async (req, res) => {
 
     const skip = (page - 1) * limit;
 
-    const [total, tenants, activeCount, cancelledCount, failedCount, activeAmountAgg] = await Promise.all([
+    const [total, tenants, activeCount, cancelledCount, revokedCount, pausedCount, failedCount, activeAmountAgg] = await Promise.all([
       Tenant.countDocuments(filter),
       Tenant.find(filter)
         .sort({ autoPayAuthorizedAt: -1, updatedAt: -1 })
@@ -255,11 +255,13 @@ exports.getAutoPayUsers = async (req, res) => {
           populate: { path: 'plan', select: 'name price durationType durationValue' },
         })
         .lean(),
-      Tenant.countDocuments({ isAutoPayEnabled: true, autoPayStatus: 'ACTIVE' }),
+      Tenant.countDocuments({ isAutoPayEnabled: true, autoPayStatus: 'ACTIVE', status: { $ne: 'SUSPENDED' } }),
       Tenant.countDocuments({ autoPayStatus: 'CANCELLED' }),
+      Tenant.countDocuments({ autoPayStatus: 'REVOKED' }),
+      Tenant.countDocuments({ autoPayStatus: 'PAUSED' }),
       Tenant.countDocuments({ autoPayStatus: 'PAYMENT_FAILED' }),
       Tenant.aggregate([
-        { $match: { isAutoPayEnabled: true, autoPayStatus: 'ACTIVE' } },
+        { $match: { isAutoPayEnabled: true, autoPayStatus: 'ACTIVE', status: { $ne: 'SUSPENDED' } } },
         { $group: { _id: null, totalRecurring: { $sum: '$autoPayAmount' } } },
       ]),
     ]);
@@ -280,6 +282,8 @@ exports.getAutoPayUsers = async (req, res) => {
       summary: {
         activeCount,
         cancelledCount,
+        revokedCount,
+        pausedCount,
         failedCount,
         totalRecurringValue: activeAmountAgg[0]?.totalRecurring || 0,
       },
