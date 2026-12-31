@@ -40,7 +40,12 @@ function hasValidAutoPayProtection(tenant, sub, now = new Date()) {
   const endMs = new Date(sub.endDate).getTime();
   if (now.getTime() <= endMs) return true;
   const nextDebitMs = tenant.autoPayNextDebitAt ? new Date(tenant.autoPayNextDebitAt).getTime() : 0;
-  const scheduledBaseMs = Math.max(endMs, Number.isFinite(nextDebitMs) ? nextDebitMs : 0);
+  const isMinutesPlan = sub.plan?.durationType === 'MINUTES';
+  const effectiveNextDebitMs =
+    Number.isFinite(nextDebitMs) && nextDebitMs > 0
+      ? (isMinutesPlan ? (nextDebitMs <= endMs + 15 * 60 * 1000 ? nextDebitMs : 0) : nextDebitMs)
+      : 0;
+  const scheduledBaseMs = Math.max(endMs, effectiveNextDebitMs);
   return now.getTime() <= scheduledBaseMs + getAutoPayBufferMs(sub.plan?.durationType);
 }
 
