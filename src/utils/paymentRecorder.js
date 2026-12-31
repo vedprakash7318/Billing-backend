@@ -81,7 +81,7 @@ async function recordPaymentEvent({
         const updated = await PaymentRecord.findByIdAndUpdate(
           existingByPayId._id,
           { $set: { ...updateSet, updatedAt: new Date() } },
-          { new: true, ...(updateSet.createdAt ? { timestamps: false } : {}) }
+          { new: true, ...(updateSet.createdAt ? { timestamps: false, overwriteImmutable: true } : {}) }
         );
         if (status === 'SUCCESS' && tenantId && (cleanOrderId || (type === 'AUTOPAY_VERIFICATION' && cleanSubId))) {
           await cleanupStalePendingDrafts({ tenantId, type, orderId: cleanOrderId, subId: cleanSubId });
@@ -104,7 +104,7 @@ async function recordPaymentEvent({
               $or: draftOrs,
             },
             { $set: { ...doc, ...(validEventDate ? { createdAt: validEventDate, updatedAt: new Date() } : {}) } },
-            { new: true, ...(validEventDate ? { timestamps: false } : {}) }
+            { new: true, ...(validEventDate ? { timestamps: false, overwriteImmutable: true } : {}) }
           );
           if (promoted) {
             if (status === 'SUCCESS') {

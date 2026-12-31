@@ -22,7 +22,7 @@ const {
   hasValidAutoPayProtection,
 } = require('./istTime');
 
-async function ensureRazorpayPaymentCaptured(razorpay, paymentObj) {
+async function ensureRazorpayPaymentCaptured(razorpay, paymentObj, captureMeta = null) {
   if (!paymentObj) return null;
   if (paymentObj.status === 'captured') return paymentObj;
   if (paymentObj.status !== 'authorized' || !paymentObj.id || !razorpay?.payments) return paymentObj;
@@ -33,8 +33,12 @@ async function ensureRazorpayPaymentCaptured(razorpay, paymentObj) {
       paymentObj.currency || 'INR'
     );
     if (cap?.id) return cap;
-  } catch {
-    // Capture may have completed concurrently; fetch fresh status
+  } catch (err) {
+    const errMsg = err?.error?.description || err?.message || 'Razorpay capture rejected';
+    console.warn(`[Razorpay Capture] Failed for ${paymentObj.id}: ${errMsg}`);
+    if (captureMeta && typeof captureMeta === 'object') {
+      captureMeta.error = errMsg;
+    }
   }
   const refetched = await razorpay.payments.fetch(paymentObj.id).catch(() => null);
   return refetched || paymentObj;
@@ -1094,6 +1098,16 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
 
     let renewedAny = false;
     let latestPlanInvoiceFailed = false;
+    const captureErrorsByPaymentId = new Map();
+    const captureWithTracking = async (payObj) => {
+      if (!payObj?.id) return payObj;
+      const meta = { error: '' };
+      const res = await ensureRazorpayPaymentCaptured(razorpay, payObj, meta);
+      if (meta.error && res?.status !== 'captured') {
+        captureErrorsByPaymentId.set(payObj.id, meta.error);
+      }
+      return res;
+    };
     const authMs = tenant.autoPayAuthorizedAt ? new Date(tenant.autoPayAuthorizedAt).getTime() : 0;
     const items = (invList?.items || []).slice().sort((a, b) => (a.issued_at || 0) - (b.issued_at || 0));
     const knownInvIds = new Set();
@@ -1151,7 +1165,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         if (!capturedPay) {
           const authPay = (ordPays?.items || []).find((p) => p.status === 'authorized');
           if (authPay?.id) {
-            const capRes = await ensureRazorpayPaymentCaptured(razorpay, authPay);
+            const capRes = await captureWithTracking(authPay);
             if (capRes?.status === 'captured') capturedPay = capRes;
           }
         }
@@ -1167,7 +1181,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         }
       } else if (inv.payment_id && inv.status !== 'paid') {
         let pObj = await razorpay.payments.fetch(inv.payment_id).catch(() => null);
-        pObj = await ensureRazorpayPaymentCaptured(razorpay, pObj);
+        pObj = await captureWithTracking(pObj);
         if (pObj?.status === 'captured') {
           payId = pObj.id;
           paidAmount = pObj.amount || paidAmount;
@@ -1217,12 +1231,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
             (String(p.notes?.tenantId || '') === String(tenant._id) && (p.invoice_id || p.subscription_id));
           if (!matchesSub) continue;
           if (p.status === 'authorized') {
-            try {
-              p = await razorpay.payments.capture(p.id, p.amount, p.currency || 'INR');
-            } catch {
-              const refetched = await razorpay.payments.fetch(p.id).catch(() => null);
-              if (refetched) p = refetched;
-            }
+            p = await captureWithTracking(p);
           }
           if (p.status !== 'captured') continue;
           if (p.invoice_id) {
@@ -1300,7 +1309,12 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         if (failedPay?.created_at) {
           failedEventAt = new Date(Number(failedPay.created_at) * 1000);
         }
-        if (failedPay && (failedPay.error_description || failedPay.error_reason)) {
+        if (failedPay?.status === 'authorized') {
+          const capErr = captureErrorsByPaymentId.get(failedPay.id);
+          failureDetail = capErr
+            ? `Payment authorized (${failedPay.id}) but Razorpay capture blocked: ${capErr}`
+            : `Payment authorized (${failedPay.id}); awaiting Razorpay capture/settlement`;
+        } else if (failedPay && (failedPay.error_description || failedPay.error_reason)) {
           failureDetail = `${failedPay.error_description || failedPay.error_reason}${failedPay.error_code ? ` (${failedPay.error_code})` : ''}`;
         }
       } else if (latestPlanInv?.order_id) {
@@ -1321,6 +1335,25 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
           }
           if (latestFailed.error_description || latestFailed.error_reason) {
             failureDetail = `${latestFailed.error_description || latestFailed.error_reason}${latestFailed.error_code ? ` (${latestFailed.error_code})` : ''}`;
+          }
+        } else {
+          let latestAuth = (ordPays?.items || [])
+            .filter((p) => p.status === 'authorized')
+            .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))[0];
+          if (!latestAuth && Array.isArray(cachedRecentPayments)) {
+            latestAuth = cachedRecentPayments
+              .filter((p) => p.status === 'authorized' && (p.order_id === failedOrderId || p.invoice_id === latestPlanInv.id))
+              .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))[0];
+          }
+          if (latestAuth) {
+            failedPaymentId = latestAuth.id;
+            if (latestAuth.created_at) {
+              failedEventAt = new Date(Number(latestAuth.created_at) * 1000);
+            }
+            const capErr = captureErrorsByPaymentId.get(latestAuth.id);
+            failureDetail = capErr
+              ? `Payment authorized (${latestAuth.id}) but Razorpay capture blocked: ${capErr}`
+              : `Payment authorized (${latestAuth.id}); awaiting Razorpay capture/settlement`;
           }
         }
       } else if (rzpSub.status === 'pending') {
@@ -1383,12 +1416,14 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       if (rzpSub.status === 'pending' || rzpSub.status === 'halted') {
         const placeholderKey = latestPlanInv?.id ? `inv_fail_${latestPlanInv.id}` : '';
         const dedupKey = failedPaymentId || placeholderKey || `sub_fail_${tenant.razorpaySubscriptionId}_${getISTParts(new Date()).dateKey}`;
+        let replacedPlaceholder = false;
         if (failedPaymentId && placeholderKey) {
-          await PaymentRecord.deleteOne({
+          const delRes = await PaymentRecord.deleteOne({
             tenant: tenant._id,
             razorpayPaymentId: placeholderKey,
             status: 'FAILED',
-          }).catch(() => {});
+          }).catch(() => null);
+          replacedPlaceholder = Boolean(delRes?.deletedCount);
         }
         const existingFail = await PaymentRecord.findOne({ razorpayPaymentId: dedupKey }).select('_id createdAt notes').lean();
         if (!existingFail) {
@@ -1415,7 +1450,7 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
           });
 
           const toEmail = tenant.email || tenant.owner?.email;
-          if (toEmail) {
+          if (toEmail && !replacedPlaceholder) {
             sendSubscriptionLifecycleEmail({
               toEmail,
               ownerName: tenant.owner?.name || tenant.businessName,
@@ -1429,12 +1464,20 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
               paymentUrl: rzpSub.short_url || '',
             }).catch(() => {});
           }
-        } else if (failedEventAt && Math.abs(new Date(existingFail.createdAt).getTime() - failedEventAt.getTime()) > 120000) {
-          // Heal placeholder timestamp to match actual Razorpay invoice/payment attempt time
+        } else if (
+          (failedEventAt && Math.abs(new Date(existingFail.createdAt).getTime() - failedEventAt.getTime()) > 120000) ||
+          (failureDetail && failureDetail !== existingFail.notes)
+        ) {
+          // Heal placeholder timestamp & error reason to match actual Razorpay payment attempt
           await PaymentRecord.updateOne(
             { _id: existingFail._id },
-            { $set: { createdAt: failedEventAt, ...(failureDetail && failureDetail !== existingFail.notes ? { notes: failureDetail } : {}) } },
-            { timestamps: false }
+            {
+              $set: {
+                ...(failedEventAt ? { createdAt: failedEventAt } : {}),
+                ...(failureDetail && failureDetail !== existingFail.notes ? { notes: failureDetail } : {}),
+              },
+            },
+            { timestamps: false, overwriteImmutable: true }
           ).catch(() => {});
         }
       }
@@ -2032,8 +2075,8 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
           if (!cap) {
             const authP = (ordPays?.items || []).find((p) => p.status === 'authorized');
             if (authP?.id) {
-              cap = await razorpay.payments.capture(authP.id, authP.amount, authP.currency || 'INR').catch(() => null);
-              if (!cap) cap = await razorpay.payments.fetch(authP.id).catch(() => null);
+              const capRes = await ensureRazorpayPaymentCaptured(razorpay, authP);
+              if (capRes?.status === 'captured') cap = capRes;
             }
           }
           if (cap?.id && cap.status === 'captured') {
@@ -2086,14 +2129,9 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
           (p.subscription_id && knownSubIds.has(String(p.subscription_id)));
         if (!belongsToTenant) continue;
         if (p.status === 'authorized') {
-          try {
-            p = await razorpay.payments.capture(p.id, p.amount, p.currency || 'INR');
-          } catch {
-            const refetched = await razorpay.payments.fetch(p.id).catch(() => null);
-            if (refetched) p = refetched;
-          }
+          p = await ensureRazorpayPaymentCaptured(razorpay, p);
         }
-        if (p.status !== 'captured') continue;
+        if (!p || p.status !== 'captured') continue;
 
         const alreadySuccess = await PaymentRecord.exists({
           tenant: tenant._id,
