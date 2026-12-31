@@ -1,19 +1,29 @@
+const crypto = require('crypto');
 const mongoose = require('mongoose');
 const Tenant = require('../models/Tenant');
+const User = require('../models/User');
 const Subscription = require('../models/Subscription');
 const Plan = require('../models/Plan');
 const AddOnPack = require('../models/AddOnPack');
 const AddOnOrder = require('../models/AddOnOrder');
 const PaymentRecord = require('../models/PaymentRecord');
+const PendingPurchase = require('../models/PendingPurchase');
 const AuditLog = require('../models/AuditLog');
 const cache = require('./cache');
 const { calculateSubscriptionDates, formatDurationLabel } = require('./duration');
 const { applyPlanQuota, creditBoosterQuota } = require('./quotaHelper');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
-const { sendSubscriptionEventEmail, sendSubscriptionLifecycleEmail, sendAutoPayStatusEmail } = require('./emailService');
+const {
+  sendSubscriptionEventEmail,
+  sendSubscriptionLifecycleEmail,
+  sendAutoPayStatusEmail,
+  sendStoreActivationEmail,
+  notifySuperAdminNewStore,
+} = require('./emailService');
 const { recordPaymentEvent, cleanupStalePendingDrafts } = require('./paymentRecorder');
 const { getRazorpayClientAndCreds } = require('./razorpayHelper');
 const { ensureGstInvoiceForPayment } = require('./gstInvoicePdf');
+const { provisionStoreAndSubscription } = require('./onboardingHelper');
 const {
   computeGraceEndDate,
   computeRetentionDate,
@@ -67,6 +77,32 @@ async function releasePaymentExecutionLock(scope, paymentId) {
   const cleanId = paymentId ? String(paymentId).trim() : '';
   if (!cleanId) return;
   await PaymentExecutionLock.deleteOne({ _id: `${scope}:${cleanId}` }).catch(() => {});
+}
+
+const activeReconcilePromises = new Map();
+
+/**
+ * Sends a lifecycle email at most once per (tenantId, alertKey) using atomic MongoDB Tenant.sentAlertKeys claim.
+ * Prevents duplicate alert emails across schedulers, webhooks, auth checks, and multi-worker instances.
+ */
+async function sendLifecycleEmailOnce({ tenantId = null, alertKey = '', asyncSend = true, ...emailParams }) {
+  if (!emailParams?.toEmail) return { skipped: true, reason: 'no_email' };
+  const cleanKey = alertKey ? String(alertKey).trim() : '';
+  if (tenantId && cleanKey) {
+    const claim = await Tenant.updateOne(
+      { _id: tenantId, sentAlertKeys: { $nin: [cleanKey] } },
+      { $addToSet: { sentAlertKeys: cleanKey } }
+    ).catch(() => null);
+    if (!claim || claim.modifiedCount === 0) {
+      return { skipped: true, reason: 'already_alerted', alertKey: cleanKey };
+    }
+  }
+  const sendPromise = sendSubscriptionLifecycleEmail(emailParams);
+  if (asyncSend) {
+    sendPromise.catch(() => {});
+    return { sent: true, queued: true, alertKey: cleanKey };
+  }
+  return await sendPromise;
 }
 
 function sleep(ms) {
@@ -1079,14 +1115,24 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
     return { synced: false };
   }
 
-  const throttleKey = `autopay_sync_${tenant._id}`;
+  const tKey = String(tenant._id);
+  if (!bypassThrottle && activeReconcilePromises.has(tKey)) {
+    return await activeReconcilePromises.get(tKey);
+  }
+
+  const throttleKey = `autopay_sync_${tKey}`;
   if (!bypassThrottle) {
     const recentlyChecked = await cache.get(throttleKey);
     if (recentlyChecked) return { synced: false, throttled: true };
-    await cache.set(throttleKey, true, 15);
+    await cache.set(throttleKey, true, 30);
   }
 
-  try {
+  const runWork = async () => {
+    const syncLockAcquired = await acquirePaymentExecutionLock('RECONCILE_AUTOPAY', tKey);
+    if (!syncLockAcquired) {
+      return { synced: false, throttled: true };
+    }
+    try {
     const { client: razorpay } = await getRazorpayClientAndCreds();
     const [rzpSub, invList] = await Promise.all([
       razorpay.subscriptions.fetch(tenant.razorpaySubscriptionId),
@@ -1276,12 +1322,20 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
 
     // Handle Razorpay Subscription non-active lifecycle states: pending (retry scheduled), halted, cancelled, paused, completed
     if (!renewedAny && rzpSub && ['pending', 'cancelled', 'halted', 'paused', 'completed'].includes(rzpSub.status)) {
+      const externallyRevokedInUpiApp =
+        rzpSub.status === 'cancelled' &&
+        Boolean(tenant.isAutoPayEnabled) &&
+        !['CANCELLED', 'REVOKED'].includes(tenant.autoPayStatus);
+      const newlyPausedExternally = rzpSub.status === 'paused' && tenant.autoPayStatus !== 'PAUSED';
+
       const nextStatus =
         rzpSub.status === 'pending' || rzpSub.status === 'halted'
           ? 'PAYMENT_FAILED'
           : rzpSub.status === 'paused'
             ? 'PAUSED'
-            : 'CANCELLED';
+            : externallyRevokedInUpiApp
+              ? 'REVOKED'
+              : 'CANCELLED';
 
       const alreadySettledTerminal =
         ['cancelled', 'completed'].includes(rzpSub.status) &&
@@ -1363,6 +1417,10 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
         }
       } else if (rzpSub.status === 'pending') {
         failureDetail = 'Razorpay auto-debit charge attempt failed; awaiting retry or manual payment method update.';
+      } else if (externallyRevokedInUpiApp) {
+        failureDetail = 'UPI AutoPay mandate revoked/removed from UPI app or bank';
+      } else if (newlyPausedExternally) {
+        failureDetail = 'UPI AutoPay mandate paused from UPI app';
       }
 
       const subEnd = tenant.currentSubscription?.endDate ? new Date(tenant.currentSubscription.endDate) : null;
@@ -1456,18 +1514,22 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
 
           const toEmail = tenant.email || tenant.owner?.email;
           if (toEmail && !replacedPlaceholder) {
-            sendSubscriptionLifecycleEmail({
+            const alertStage = rzpSub.status === 'halted' ? 'HALTED' : 'PENDING_RETRY';
+            const alertScopeId = latestPlanInv?.id || getISTParts(new Date()).dateKey;
+            await sendLifecycleEmailOnce({
+              tenantId: tenant._id,
+              alertKey: `${alertStage}:${tenant.razorpaySubscriptionId}:${alertScopeId}`,
               toEmail,
               ownerName: tenant.owner?.name || tenant.businessName,
               businessName: tenant.businessName,
-              type: rzpSub.status === 'halted' ? 'HALTED' : 'PENDING_RETRY',
+              type: alertStage,
               planName: tenant.autoPayPlanName || tenant.currentSubscription?.plan?.name || '',
               endDate: subEnd,
               graceEndDate: graceEnd,
               mandateId: tenant.razorpaySubscriptionId,
               reason: failureDetail,
               paymentUrl: rzpSub.short_url || '',
-            }).catch(() => {});
+            });
           }
         } else if (
           (failedEventAt && Math.abs(new Date(existingFail.createdAt).getTime() - failedEventAt.getTime()) > 120000) ||
@@ -1490,6 +1552,27 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       await cache.del(`sub_overview_${tenant._id}`);
       await cache.del(`stats_${tenant._id}`);
       await invalidateTenantAuthCache(tenant._id, tenant.owner?._id || tenant.owner);
+
+      // Zero-webhook resilience: alert customer when UPI AutoPay mandate was revoked or paused externally in UPI app
+      if (externallyRevokedInUpiApp || newlyPausedExternally) {
+        const toEmail = tenant.email || tenant.owner?.email;
+        if (toEmail) {
+          const alertStage = externallyRevokedInUpiApp ? 'MANDATE_REVOKED' : 'PAUSED';
+          await sendLifecycleEmailOnce({
+            tenantId: tenant._id,
+            alertKey: `${alertStage}:${tenant.razorpaySubscriptionId}:${getISTParts(new Date()).dateKey}`,
+            toEmail,
+            ownerName: tenant.owner?.name || tenant.businessName,
+            businessName: tenant.businessName,
+            type: alertStage,
+            planName: tenant.autoPayPlanName || tenant.currentSubscription?.plan?.name || '',
+            endDate: subEnd,
+            graceEndDate: graceEnd,
+            mandateId: tenant.razorpaySubscriptionId,
+            reason: failureDetail,
+          });
+        }
+      }
       }
     } else if (!renewedAny && rzpSub && ['active', 'authenticated', 'created'].includes(rzpSub.status)) {
       const subObj = tenant.currentSubscription;
@@ -1567,7 +1650,20 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
   } catch (err) {
     console.warn('reconcileTenantAutoPayFromRazorpay warning:', err?.error?.description || err.message);
     return { synced: false, error: err.message };
+  } finally {
+    await releasePaymentExecutionLock('RECONCILE_AUTOPAY', tKey);
   }
+  };
+
+  const workPromise = runWork().finally(() => {
+    if (activeReconcilePromises.get(tKey) === workPromise) {
+      activeReconcilePromises.delete(tKey);
+    }
+  });
+  if (!bypassThrottle) {
+    activeReconcilePromises.set(tKey, workPromise);
+  }
+  return await workPromise;
 }
 
 /**
@@ -2434,6 +2530,194 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
   };
 }
 
+/**
+ * Provisions a pending public website signup payment idempotently (used by both Webhook & Scheduler API sync).
+ */
+async function recoverPendingPublicPurchase({
+  razorpayOrderId,
+  paymentId,
+  paymentMethodLabel = 'RAZORPAY',
+  paymentCreatedAt = null,
+  verifiedVia = 'RAZORPAY_RECOVERY',
+  sourceLabel = 'Website Purchase (Auto-Synced)',
+}) {
+  if (!razorpayOrderId || !paymentId) {
+    return { recovered: false, reason: 'missing_ids' };
+  }
+
+  const lockAcquired = await acquirePaymentExecutionLock('PUBLIC_STORE_SIGNUP', razorpayOrderId);
+  if (!lockAcquired) {
+    return { recovered: false, reason: 'already_processing' };
+  }
+
+  try {
+    const pending = await PendingPurchase.findOne({ razorpayOrderId });
+    if (!pending) return { recovered: false, reason: 'pending_not_found' };
+    if (pending.status !== 'PENDING') {
+      return { recovered: false, alreadyProcessed: true, tenantId: pending.completedTenant || null };
+    }
+
+    const [alreadySub, existingUser, plan] = await Promise.all([
+      Subscription.findOne({ transactionRef: paymentId }).select('_id tenant').lean(),
+      User.findOne({ email: pending.email }).select('_id tenant').lean(),
+      Plan.findById(pending.plan),
+    ]);
+
+    if (alreadySub || existingUser || !plan) {
+      return {
+        recovered: false,
+        alreadyProcessed: Boolean(alreadySub || existingUser),
+        tenantId: alreadySub?.tenant || existingUser?.tenant || null,
+        reason: alreadySub ? 'already_provisioned' : existingUser ? 'user_exists' : 'plan_not_found',
+      };
+    }
+
+    const tempPwd = crypto.randomBytes(6).toString('base64url');
+    const { user, tenant: newTenant, subscription: newSub } = await provisionStoreAndSubscription({
+      businessName: pending.businessName,
+      ownerName: pending.ownerName,
+      email: pending.email,
+      password: tempPwd,
+      phone: pending.phone,
+      address: pending.address,
+      city: pending.city,
+      state: pending.state,
+      pincode: pending.pincode,
+      gstin: pending.gstin,
+      plan,
+      paymentStatus: 'PAID',
+      paymentMethod: paymentMethodLabel || 'RAZORPAY',
+      amountPaid: plan.price,
+      transactionRef: paymentId,
+      razorpayOrderId,
+      notes: `${sourceLabel} (Order: ${razorpayOrderId})`,
+      performedBy: pending.email,
+    });
+
+    await User.updateOne({ _id: user._id }, { $set: { passwordHash: pending.passwordHash } });
+    await PendingPurchase.updateOne(
+      { _id: pending._id },
+      { $set: { status: 'COMPLETED', completedTenant: newTenant._id, completedAt: new Date() } }
+    );
+
+    const rec = await recordPaymentEvent({
+      tenantId: newTenant._id,
+      planId: plan._id,
+      subscriptionId: newSub._id,
+      businessName: newTenant.businessName,
+      ownerName: pending.ownerName,
+      email: pending.email,
+      phone: pending.phone,
+      type: 'PLAN_PURCHASE',
+      status: 'SUCCESS',
+      amount: plan.price,
+      paymentMethod: paymentMethodLabel || 'RAZORPAY',
+      planName: plan.name,
+      cycleLabel: formatDurationLabel(plan.durationType, plan.durationValue),
+      razorpayPaymentId: paymentId,
+      razorpayOrderId,
+      verifiedVia,
+      notes: `${sourceLabel}: Store Activated`,
+      eventCreatedAt: paymentCreatedAt,
+    });
+
+    const invBundle = await ensureGstInvoiceForPayment(rec, {
+      tenant: newTenant,
+      subscription: newSub,
+      plan,
+    }).catch(() => null);
+
+    sendStoreActivationEmail({
+      toEmail: pending.email,
+      ownerName: pending.ownerName,
+      businessName: newTenant.businessName,
+      password: '(Same password chosen during checkout)',
+      planName: plan.name,
+      startDate: newSub.startDate,
+      endDate: newSub.endDate,
+      amountPaid: plan.price,
+      paymentRef: paymentId,
+      paymentModeLabel: 'One-Time Payment (Razorpay)',
+      billingCycle: formatDurationLabel(plan.durationType, plan.durationValue),
+      invoiceNumber: invBundle?.invoiceNumber || '',
+      attachmentBase64: invBundle?.attachmentBase64 || '',
+      attachmentName: invBundle?.attachmentName || '',
+    }).catch(() => {});
+
+    notifySuperAdminNewStore({
+      businessName: newTenant.businessName,
+      ownerName: pending.ownerName,
+      email: pending.email,
+      phone: pending.phone,
+      planName: plan.name,
+      amountPaid: plan.price,
+      paymentMethod: paymentMethodLabel || 'RAZORPAY',
+      paymentRef: paymentId,
+      source: sourceLabel,
+    }).catch(() => {});
+
+    return { recovered: true, tenantId: newTenant._id, subscriptionId: newSub._id };
+  } finally {
+    await releasePaymentExecutionLock('PUBLIC_STORE_SIGNUP', razorpayOrderId);
+  }
+}
+
+/**
+ * Webhook-less background sync for interrupted public website signups via Razorpay Orders API.
+ */
+async function reconcilePendingPublicPurchases({ now = new Date() } = {}) {
+  const cutoffRecent = new Date(now.getTime() - 20 * 1000);
+  const cutoffOld = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+  const pendings = await PendingPurchase.find({
+    status: 'PENDING',
+    createdAt: { $gte: cutoffOld, $lte: cutoffRecent },
+  })
+    .sort({ createdAt: -1 })
+    .limit(20)
+    .lean();
+
+  if (!pendings.length) return { checked: 0, recovered: 0 };
+
+  const { client: razorpay } = await getRazorpayClientAndCreds();
+  let recovered = 0;
+
+  for (const p of pendings) {
+    try {
+      const ordPays = await razorpay.orders.fetchPayments(p.razorpayOrderId).catch(() => null);
+      const items = Array.isArray(ordPays?.items) ? ordPays.items : [];
+      let settled = items.find((x) => x.status === 'captured') || null;
+      if (!settled) {
+        const authP = items.find((x) => x.status === 'authorized');
+        if (authP?.id) {
+          const cap = await ensureRazorpayPaymentCaptured(razorpay, authP);
+          if (cap?.status === 'captured') settled = cap;
+        }
+      }
+      if (settled?.id) {
+        const methodLabel = formatPaymentMethodFromRazorpay(settled, 'RAZORPAY');
+        const res = await recoverPendingPublicPurchase({
+          razorpayOrderId: p.razorpayOrderId,
+          paymentId: settled.id,
+          paymentMethodLabel: methodLabel,
+          paymentCreatedAt: settled.created_at ? new Date(Number(settled.created_at) * 1000) : null,
+          verifiedVia: 'SCHEDULER_RECOVERY',
+          sourceLabel: 'Website Purchase (Auto-Synced)',
+        });
+        if (res.recovered) recovered += 1;
+      } else {
+        const ageMs = now.getTime() - new Date(p.createdAt).getTime();
+        const hasPendingOrCreated = items.some((x) => ['created', 'authorized'].includes(x.status));
+        const hasFailed = items.some((x) => x.status === 'failed');
+        if (!hasPendingOrCreated && hasFailed && ageMs > 30 * 60 * 1000) {
+          await PendingPurchase.updateOne({ _id: p._id, status: 'PENDING' }, { $set: { status: 'FAILED' } }).catch(() => {});
+        }
+      }
+    } catch {}
+  }
+
+  return { checked: pendings.length, recovered };
+}
+
 module.exports = {
   calculateStackedDatesForTenant,
   cancelRazorpaySubscriptionSafely,
@@ -2443,6 +2727,9 @@ module.exports = {
   fulfillAddOnOrder,
   activateAutoPayMandateRecord,
   processAutoPayRenewal,
+  sendLifecycleEmailOnce,
+  recoverPendingPublicPurchase,
+  reconcilePendingPublicPurchases,
   reconcileTenantAutoPayFromRazorpay,
   reconcileTenantPendingPayments,
   reconcileTenantAllRazorpayPayments,

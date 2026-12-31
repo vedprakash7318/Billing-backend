@@ -39,6 +39,7 @@ const tenantSchema = new mongoose.Schema(
     autoPayRazorpayStatus: { type: String, trim: true, default: '' },
     autoPayFailureReason: { type: String, trim: true },
     autoPayPaymentUrl: { type: String, trim: true, default: '' },
+    sentAlertKeys: { type: [String], default: [] },
     graceEndDate: { type: Date, default: null },
     dataRetentionUntil: { type: Date, default: null },
     // Live SMS & WhatsApp balance quotas (Split into Plan Quota & Non-Expiring Booster)

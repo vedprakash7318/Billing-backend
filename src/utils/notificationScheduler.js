@@ -1,12 +1,17 @@
 const Tenant = require('../models/Tenant');
 const Subscription = require('../models/Subscription');
+const PaymentRecord = require('../models/PaymentRecord');
 const cache = require('./cache');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const {
   sendAutoPayPreDebitReminderEmail,
   sendOneTimeRenewalReminderEmail,
 } = require('./emailService');
-const { reconcileTenantAutoPayFromRazorpay } = require('./autoPayRenewalHelper');
+const {
+  reconcileTenantAutoPayFromRazorpay,
+  reconcileTenantPendingPayments,
+  reconcilePendingPublicPurchases,
+} = require('./autoPayRenewalHelper');
 const {
   DAY_MS,
   getISTCalendarDaysRemaining,
@@ -158,6 +163,27 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
 
   try {
     const now = nowOverride ? new Date(nowOverride) : new Date();
+
+    // 0. Zero-webhook recovery: reconcile interrupted public signups & pending store checkouts directly via Razorpay API
+    if (!options?.tenantId) {
+      await reconcilePendingPublicPurchases({ now }).catch(() => {});
+    }
+    try {
+      const pendingTenantQuery = {
+        status: 'PENDING',
+        createdAt: {
+          $gte: new Date(now.getTime() - 48 * 60 * 60 * 1000),
+          $lte: new Date(now.getTime() - 20 * 1000),
+        },
+        ...(options?.tenantId ? { tenant: options.tenantId } : {}),
+      };
+      const pendingRecs = await PaymentRecord.find(pendingTenantQuery).select('tenant').lean();
+      const pendingTenantIds = [...new Set((pendingRecs || []).map((r) => r.tenant && String(r.tenant)).filter(Boolean))].slice(0, 25);
+      for (const pTid of pendingTenantIds) {
+        await reconcileTenantPendingPayments(pTid, { performedBy: 'SCHEDULER_SYNC' }).catch(() => {});
+      }
+    } catch {}
+
     const tenantQuery = {
       status: { $ne: 'SUSPENDED' },
       currentSubscription: { $ne: null },
@@ -237,8 +263,21 @@ async function runSubscriptionAndAutoPayCheck(nowOverride = null, options = {}) 
         tenant.razorpaySubscriptionId &&
         (Boolean(tenant.isAutoPayEnabled) || ['ACTIVE', 'PAYMENT_FAILED'].includes(tenant.autoPayStatus))
       ) {
-        // Near-expiry, expired (up to 14d), or failed-retry live sync: check if Razorpay deducted payment
-        if ((msLeft <= DAY_MS && now.getTime() - endMs <= 14 * DAY_MS) || tenant.autoPayStatus === 'PAYMENT_FAILED') {
+        // Near-expiry, expired (up to 14d), or failed-retry live sync: check every 60s;
+        // Otherwise run lightweight periodic sync every 10m so external UPI-app mandate revokes are caught without webhooks.
+        const isHotAutoPayWindow =
+          (msLeft <= DAY_MS && now.getTime() - endMs <= 14 * DAY_MS) ||
+          tenant.autoPayStatus === 'PAYMENT_FAILED';
+        let shouldRunAutoPaySync = isHotAutoPayWindow;
+        if (!shouldRunAutoPaySync) {
+          const periodicKey = `autopay_periodic_${tenant._id}`;
+          const recentlyPolled = await cache.get(periodicKey);
+          if (!recentlyPolled) {
+            shouldRunAutoPaySync = true;
+            await cache.set(periodicKey, true, 600);
+          }
+        }
+        if (shouldRunAutoPaySync) {
           const preSync = await reconcileTenantAutoPayFromRazorpay(tenant, {
             bypassThrottle: msLeft <= 0 && tenant.status === 'ACTIVE',
           });

@@ -15,7 +15,6 @@ const { invalidateTenantAuthCache } = require('../middleware/auth');
 const {
   sendSubscriptionEventEmail,
   sendAutoPayStatusEmail,
-  sendSubscriptionLifecycleEmail,
 } = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const {
@@ -24,6 +23,7 @@ const {
   activateOneTimeOrderSubscription,
   fulfillAddOnOrder,
   activateAutoPayMandateRecord,
+  sendLifecycleEmailOnce,
   reconcileTenantAutoPayFromRazorpay,
   reconcileTenantPendingPayments,
   reconcileTenantAllRazorpayPayments,
@@ -2221,7 +2221,9 @@ exports.cancelAutoPay = async (req, res) => {
     const adminEmail = tenant.email || req.user?.email;
     const endDateFormatted = formatISTDate(exactEndDate);
     if (adminEmail) {
-      sendSubscriptionLifecycleEmail({
+      await sendLifecycleEmailOnce({
+        tenantId: tenant._id,
+        alertKey: `CANCELLED_AT_CYCLE_END:${tenant.razorpaySubscriptionId || tenant.autoPayMandateId || 'local'}:${getISTParts(new Date()).dateKey}`,
         toEmail: adminEmail,
         ownerName: req.user?.name || tenant.businessName,
         businessName: tenant.businessName,
@@ -2229,7 +2231,7 @@ exports.cancelAutoPay = async (req, res) => {
         planName: tenant.autoPayPlanName || 'Subscription Plan',
         endDate: exactEndDate,
         reason: reasonText,
-      }).catch(() => {});
+      });
     }
 
     return res.json({

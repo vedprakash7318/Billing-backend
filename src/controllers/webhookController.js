@@ -10,23 +10,23 @@ const PendingPurchase = require('../models/PendingPurchase');
 const cache = require('../utils/cache');
 const { invalidateTenantAuthCache } = require('../middleware/auth');
 const {
-  sendSubscriptionLifecycleEmail,
   sendStoreActivationEmail,
   notifySuperAdminNewStore,
 } = require('../utils/emailService');
 const { recordPaymentEvent } = require('../utils/paymentRecorder');
 const {
   processAutoPayRenewal,
+  sendLifecycleEmailOnce,
   activateOneTimeOrderSubscription,
   fulfillAddOnOrder,
   activateAutoPayMandateRecord,
-  finalizeInvoiceAndConfirmationEmail,
+  recoverPendingPublicPurchase,
   isAddonOnlyRazorpayInvoice,
   formatPaymentMethodFromRazorpay,
 } = require('../utils/autoPayRenewalHelper');
 const { getRazorpayClientAndCreds, resolveWebhookSecret } = require('../utils/razorpayHelper');
 const { ensureGstInvoiceForPayment } = require('../utils/gstInvoicePdf');
-const { computeGraceEndDate, formatISTDate } = require('../utils/istTime');
+const { computeGraceEndDate, formatISTDate, getISTParts } = require('../utils/istTime');
 const { formatDurationLabel } = require('../utils/duration');
 const { provisionStoreAndSubscription } = require('../utils/onboardingHelper');
 
@@ -434,7 +434,10 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
         const toEmail = tenant.email || tenant.owner?.email;
         if (toEmail) {
-          sendSubscriptionLifecycleEmail({
+          const invRef = payload.invoice?.entity?.id || payment?.invoice_id || paymentId || getISTParts(new Date()).dateKey;
+          await sendLifecycleEmailOnce({
+            tenantId: tenant._id,
+            alertKey: `PENDING_RETRY:${subId || tenant.razorpaySubscriptionId}:${invRef}`,
             toEmail,
             ownerName: tenant.owner?.name || tenant.businessName,
             businessName: tenant.businessName,
@@ -445,7 +448,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             mandateId: subId || tenant.autoPayMandateId,
             reason: tenant.autoPayFailureReason,
             paymentUrl: subEntity?.short_url || tenant.autoPayPaymentUrl || '',
-          }).catch(() => {});
+          });
         }
         resultSummary = `pending_grace:${tenant._id}`;
       }
@@ -515,7 +518,10 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
         const toEmail = tenant.email || tenant.owner?.email;
         if (toEmail) {
-          sendSubscriptionLifecycleEmail({
+          const invRef = payload.invoice?.entity?.id || paymentId || getISTParts(new Date()).dateKey;
+          await sendLifecycleEmailOnce({
+            tenantId: tenant._id,
+            alertKey: `HALTED:${subId || tenant.razorpaySubscriptionId}:${invRef}`,
             toEmail,
             ownerName: tenant.owner?.name || tenant.businessName,
             businessName: tenant.businessName,
@@ -526,7 +532,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             mandateId: subId || tenant.autoPayMandateId,
             reason: tenant.autoPayFailureReason,
             paymentUrl: subEntity?.short_url || tenant.autoPayPaymentUrl || '',
-          }).catch(() => {});
+          });
         }
         resultSummary = `halted_readonly:${tenant._id}`;
       }
@@ -586,16 +592,19 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
         const toEmail = tenant.email || tenant.owner?.email;
         if (toEmail) {
-          sendSubscriptionLifecycleEmail({
+          const cancelType = isExternalUpiRevoke ? 'MANDATE_REVOKED' : 'CANCELLED_AT_CYCLE_END';
+          await sendLifecycleEmailOnce({
+            tenantId: tenant._id,
+            alertKey: `${cancelType}:${subId || tenant.autoPayMandateId}:${getISTParts(new Date()).dateKey}`,
             toEmail,
             ownerName: tenant.owner?.name || tenant.businessName,
             businessName: tenant.businessName,
-            type: isExternalUpiRevoke ? 'MANDATE_REVOKED' : 'CANCELLED_AT_CYCLE_END',
+            type: cancelType,
             planName: tenant.autoPayPlanName || tenant.currentSubscription?.plan?.name || '',
             endDate: curEnd,
             mandateId: tenant.autoPayMandateId || subId,
             reason: tenant.autoPayFailureReason,
-          }).catch(() => {});
+          });
         }
         resultSummary = `cancelled_retain_paid:${tenant._id}`;
       }
@@ -625,7 +634,9 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
         const toEmail = tenant.email || tenant.owner?.email;
         if (toEmail) {
-          sendSubscriptionLifecycleEmail({
+          await sendLifecycleEmailOnce({
+            tenantId: tenant._id,
+            alertKey: `PAUSED:${subId || tenant.autoPayMandateId}:${getISTParts(new Date()).dateKey}`,
             toEmail,
             ownerName: tenant.owner?.name || tenant.businessName,
             businessName: tenant.businessName,
@@ -633,7 +644,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             planName: tenant.autoPayPlanName || tenant.currentSubscription?.plan?.name || '',
             endDate: tenant.currentSubscription?.endDate || null,
             mandateId: subId || tenant.autoPayMandateId,
-          }).catch(() => {});
+          });
         }
         resultSummary = `paused:${tenant._id}`;
       }
@@ -669,7 +680,9 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
         const toEmail = tenant.email || tenant.owner?.email;
         if (toEmail) {
-          sendSubscriptionLifecycleEmail({
+          await sendLifecycleEmailOnce({
+            tenantId: tenant._id,
+            alertKey: `RESUMED:${subId || tenant.autoPayMandateId}:${getISTParts(new Date()).dateKey}`,
             toEmail,
             ownerName: tenant.owner?.name || tenant.businessName,
             businessName: tenant.businessName,
@@ -677,7 +690,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             planName: tenant.autoPayPlanName || tenant.currentSubscription?.plan?.name || '',
             endDate: tenant.currentSubscription?.endDate || null,
             mandateId: subId || tenant.autoPayMandateId,
-          }).catch(() => {});
+          });
         }
         resultSummary = `resumed:${tenant._id}`;
       }
@@ -802,7 +815,10 @@ exports.handleRazorpayWebhook = async (req, res) => {
 
           const toEmail = tenant.email || tenant.owner?.email;
           if (toEmail) {
-            sendSubscriptionLifecycleEmail({
+            const invRef = invoiceEntity?.id || payment?.invoice_id || paymentId || getISTParts(new Date()).dateKey;
+            await sendLifecycleEmailOnce({
+              tenantId: tenant._id,
+              alertKey: `PENDING_RETRY:${effectiveSubId || tenant.razorpaySubscriptionId}:${invRef}`,
               toEmail,
               ownerName: tenant.owner?.name || tenant.businessName,
               businessName: tenant.businessName,
@@ -812,7 +828,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
               graceEndDate: tenant.graceEndDate || null,
               mandateId: effectiveSubId || tenant.autoPayMandateId,
               reason: tenant.autoPayFailureReason,
-            }).catch(() => {});
+            });
           }
           resultSummary = `autopay_renewal_failed:${paymentId}`;
         } else {
@@ -947,92 +963,22 @@ exports.handleRazorpayWebhook = async (req, res) => {
           : `order_already_processed:${effectivePaymentId}`;
       } else if (orderNotes.type === 'PUBLIC_STORE_SIGNUP' && effectiveOrderId && effectivePaymentId) {
         // Recover Website self-serve signup if user closed browser mid-payment
-        const pending = await PendingPurchase.findOne({ razorpayOrderId: effectiveOrderId });
-        if (pending && pending.status === 'PENDING') {
-          const alreadySub = await Subscription.findOne({ transactionRef: payment.id }).lean();
-          const existingUser = await User.findOne({ email: pending.email }).lean();
-          const plan = await Plan.findById(pending.plan);
-          if (!alreadySub && !existingUser && plan) {
-            const tempPwd = crypto.randomBytes(6).toString('base64url');
-            const { user, tenant: newTenant, subscription: newSub } = await provisionStoreAndSubscription({
-              businessName: pending.businessName,
-              ownerName: pending.ownerName,
-              email: pending.email,
-              password: tempPwd,
-              phone: pending.phone,
-              address: pending.address,
-              city: pending.city,
-              state: pending.state,
-              pincode: pending.pincode,
-              gstin: pending.gstin,
-              plan,
-              paymentStatus: 'PAID',
-              paymentMethod: 'RAZORPAY',
-              amountPaid: plan.price,
-              transactionRef: payment.id,
-              razorpayOrderId: effectiveOrderId,
-              notes: `Webhook Recovered Website Purchase (Order: ${effectiveOrderId})`,
-              performedBy: pending.email,
-            });
-            // Preserve the exact password hash chosen by customer during checkout
-            await User.updateOne({ _id: user._id }, { $set: { passwordHash: pending.passwordHash } });
-            await PendingPurchase.updateOne(
-              { _id: pending._id },
-              { $set: { status: 'COMPLETED', completedTenant: newTenant._id, completedAt: new Date() } }
-            );
-            const rec = await recordPaymentEvent({
-              tenantId: newTenant._id,
-              planId: plan._id,
-              subscriptionId: newSub._id,
-              businessName: newTenant.businessName,
-              ownerName: pending.ownerName,
-              email: pending.email,
-              phone: pending.phone,
-              type: 'PLAN_PURCHASE',
-              status: 'SUCCESS',
-              amount: plan.price,
-              paymentMethod: 'RAZORPAY',
-              planName: plan.name,
-              cycleLabel: formatDurationLabel(plan.durationType, plan.durationValue),
-              razorpayPaymentId: payment.id,
-              razorpayOrderId: effectiveOrderId,
-              verifiedVia: 'WEBHOOK_RECOVERY',
-              notes: 'Website Store Activated via Webhook Recovery',
-            });
-            const invBundle = await ensureGstInvoiceForPayment(rec, { tenant: newTenant, subscription: newSub, plan }).catch(() => null);
-            sendStoreActivationEmail({
-              toEmail: pending.email,
-              ownerName: pending.ownerName,
-              businessName: newTenant.businessName,
-              password: '(Same password chosen during checkout)',
-              planName: plan.name,
-              startDate: newSub.startDate,
-              endDate: newSub.endDate,
-              amountPaid: plan.price,
-              paymentRef: payment.id,
-              paymentModeLabel: 'One-Time Payment (Razorpay)',
-              billingCycle: formatDurationLabel(plan.durationType, plan.durationValue),
-              invoiceNumber: invBundle?.invoiceNumber || '',
-              attachmentBase64: invBundle?.attachmentBase64 || '',
-              attachmentName: invBundle?.attachmentName || '',
-            }).catch(() => {});
-            notifySuperAdminNewStore({
-              businessName: newTenant.businessName,
-              ownerName: pending.ownerName,
-              email: pending.email,
-              phone: pending.phone,
-              planName: plan.name,
-              amountPaid: plan.price,
-              paymentMethod: 'RAZORPAY',
-              paymentRef: payment.id,
-              source: 'Website Purchase (Webhook Recovery)',
-            }).catch(() => {});
-            processedLog.tenant = newTenant._id;
-            resultSummary = `public_signup_recovered:${newTenant._id}`;
-          } else {
-            resultSummary = 'public_signup_already_provisioned';
-          }
+        const pubRes = await recoverPendingPublicPurchase({
+          razorpayOrderId: effectiveOrderId,
+          paymentId: effectivePaymentId,
+          paymentMethodLabel: methodLabel,
+          paymentCreatedAt: rzpEventCreatedAt,
+          verifiedVia: 'WEBHOOK_RECOVERY',
+          sourceLabel: 'Website Purchase (Webhook Recovery)',
+        });
+        if (pubRes.tenantId) {
+          processedLog.tenant = pubRes.tenantId;
         }
+        resultSummary = pubRes.recovered
+          ? `public_signup_recovered:${pubRes.tenantId}`
+          : pubRes.alreadyProcessed
+            ? 'public_signup_already_provisioned'
+            : `public_signup_skipped:${pubRes.reason || 'not_found'}`;
       } else if (
         (orderNotes.type === 'AUTOPAY_RENEWAL' ||
           event === 'subscription.charged' ||
