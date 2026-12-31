@@ -265,6 +265,11 @@ exports.handleRazorpayWebhook = async (req, res) => {
               amountInPaise: payment.amount,
               planId: notes.planId || tenant.autoPayPlan || null,
               razorpayInvoiceId: invoiceEntity?.id || payment.invoice_id || '',
+              paymentCreatedAt: payment?.created_at
+                ? new Date(Number(payment.created_at) * 1000)
+                : invoiceEntity?.paid_at
+                  ? new Date(Number(invoiceEntity.paid_at) * 1000)
+                  : null,
               source: 'WEBHOOK',
             });
           } else {
@@ -295,6 +300,11 @@ exports.handleRazorpayWebhook = async (req, res) => {
                 razorpaySubscriptionId: subId || '',
                 verifiedVia: 'WEBHOOK',
                 notes: `Subscription Activated (${subId || ''})`,
+                eventCreatedAt: payment?.created_at
+                  ? new Date(Number(payment.created_at) * 1000)
+                  : invoiceEntity?.paid_at
+                    ? new Date(Number(invoiceEntity.paid_at) * 1000)
+                    : null,
               });
               await finalizeInvoiceAndConfirmationEmail({
                 paymentRecord: payRec,
@@ -370,6 +380,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             razorpaySubscriptionId: subId || '',
             verifiedVia: 'WEBHOOK_PENDING',
             notes: tenant.autoPayFailureReason,
+            eventCreatedAt: payment?.created_at ? new Date(Number(payment.created_at) * 1000) : req.body?.created_at ? new Date(Number(req.body.created_at) * 1000) : null,
           });
         }
 
@@ -449,6 +460,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
             razorpaySubscriptionId: subId || '',
             verifiedVia: 'WEBHOOK_HALTED',
             notes: tenant.autoPayFailureReason,
+            eventCreatedAt: payment?.created_at ? new Date(Number(payment.created_at) * 1000) : req.body?.created_at ? new Date(Number(req.body.created_at) * 1000) : null,
           });
         }
 
@@ -722,6 +734,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
           razorpaySubscriptionId: effectiveSubId,
           verifiedVia: 'WEBHOOK',
           notes: errDesc,
+          eventCreatedAt: payment?.created_at ? new Date(Number(payment.created_at) * 1000) : null,
         });
 
         if (isCurrentSubscriptionRenewalFailure) {
@@ -759,21 +772,49 @@ exports.handleRazorpayWebhook = async (req, res) => {
       }
     }
 
-    // 3H. Payment Captured / Order Paid / Subscription Charged (Recurring Renewal + Browser-Close Order Recovery)
-    else if (event === 'payment.captured' || event === 'order.paid' || event === 'subscription.charged' || event === 'invoice.paid') {
+    // 3H. Payment Authorized / Captured / Order Paid / Subscription Charged / Invoice Paid
+    else if (
+      event === 'payment.authorized' ||
+      event === 'payment.captured' ||
+      event === 'order.paid' ||
+      event === 'subscription.charged' ||
+      event === 'invoice.paid'
+    ) {
       const orderEntity = payload.order?.entity;
-      let invoiceEntity = payload.invoice?.entity || null;
-      if (!invoiceEntity && payment?.invoice_id && (event === 'payment.captured' || event === 'order.paid')) {
+      let paymentEntity = payment;
+      if (event === 'payment.authorized' && paymentEntity?.id) {
         try {
           const { client: razorpay } = await getRazorpayClientAndCreds();
-          invoiceEntity = await razorpay.invoices.fetch(payment.invoice_id).catch(() => null);
+          const captured = await razorpay.payments
+            .capture(paymentEntity.id, paymentEntity.amount, paymentEntity.currency || 'INR')
+            .catch(() => null);
+          if (captured?.id) {
+            paymentEntity = captured;
+          } else {
+            const refetched = await razorpay.payments.fetch(paymentEntity.id).catch(() => null);
+            if (refetched?.id) paymentEntity = refetched;
+          }
         } catch {}
       }
-      const effectiveOrderId = payment?.order_id || orderEntity?.id || invoiceEntity?.order_id || '';
+      let invoiceEntity = payload.invoice?.entity || null;
+      if (!invoiceEntity && paymentEntity?.invoice_id && (event === 'payment.authorized' || event === 'payment.captured' || event === 'order.paid')) {
+        try {
+          const { client: razorpay } = await getRazorpayClientAndCreds();
+          invoiceEntity = await razorpay.invoices.fetch(paymentEntity.invoice_id).catch(() => null);
+        } catch {}
+      }
+      const effectiveOrderId = paymentEntity?.order_id || orderEntity?.id || invoiceEntity?.order_id || '';
       const orderNotes = { ...notes, ...(orderEntity?.notes || {}), ...(invoiceEntity?.notes || {}) };
-      const effectivePaymentId = payment?.id || invoiceEntity?.payment_id || '';
-      const effectiveAmount = payment?.amount ?? invoiceEntity?.amount_paid ?? invoiceEntity?.amount ?? null;
-      const methodLabel = formatPaymentMethodFromRazorpay(payment, 'RAZORPAY');
+      const effectivePaymentId = paymentEntity?.id || invoiceEntity?.payment_id || '';
+      const effectiveAmount = paymentEntity?.amount ?? invoiceEntity?.amount_paid ?? invoiceEntity?.amount ?? null;
+      const methodLabel = formatPaymentMethodFromRazorpay(paymentEntity, 'RAZORPAY');
+      const rzpEventCreatedAt = paymentEntity?.created_at
+        ? new Date(Number(paymentEntity.created_at) * 1000)
+        : invoiceEntity?.paid_at
+          ? new Date(Number(invoiceEntity.paid_at) * 1000)
+          : req.body?.created_at
+            ? new Date(Number(req.body.created_at) * 1000)
+            : null;
 
       const isAddonOnlyInvoice = isAddonOnlyRazorpayInvoice(invoiceEntity, tenant?.autoPayAmount || 0);
       const isAlreadyAuthCharge =
@@ -941,7 +982,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
           event === 'subscription.charged' ||
           event === 'invoice.paid' ||
           Boolean(subId) ||
-          Boolean(payment?.invoice_id)) &&
+          Boolean(paymentEntity?.invoice_id)) &&
         effectivePaymentId
       ) {
         const result = await processAutoPayRenewal({
@@ -951,13 +992,32 @@ exports.handleRazorpayWebhook = async (req, res) => {
           orderId: effectiveOrderId,
           amountInPaise: effectiveAmount,
           planId: orderNotes.planId || null,
-          razorpayInvoiceId: invoiceEntity?.id || payment?.invoice_id || '',
+          razorpayInvoiceId: invoiceEntity?.id || paymentEntity?.invoice_id || '',
+          paymentCreatedAt: rzpEventCreatedAt,
           source: 'WEBHOOK',
         });
         resultSummary = result.renewed
           ? `renewed:${effectivePaymentId}`
           : `renewal_skipped:${result.reason}`;
       }
+    }
+
+    // 3I. Refund Created / Processed -> Annotate PaymentRecord cleanly so refunds remain visible
+    else if ((event === 'refund.created' || event === 'refund.processed') && payload.refund?.entity) {
+      const refEnt = payload.refund.entity;
+      if (refEnt.payment_id) {
+        const pr = await PaymentRecord.findOne({ razorpayPaymentId: refEnt.payment_id }).lean();
+        if (pr) {
+          const rrnPart = refEnt.acquirer_data?.rrn ? ` | RRN: ${refEnt.acquirer_data.rrn}` : '';
+          const noteSuffix = `Refund ${event === 'refund.processed' ? 'Processed' : 'Initiated'} (${refEnt.id}${rrnPart})`;
+          const nextNotes = pr.notes && pr.notes.includes(refEnt.id) ? pr.notes : [pr.notes, noteSuffix].filter(Boolean).join(' | ');
+          await PaymentRecord.updateOne({ _id: pr._id }, { $set: { notes: nextNotes } }).catch(() => {});
+          if (pr.tenant) {
+            await cache.del(`sub_overview_${pr.tenant}`);
+          }
+        }
+      }
+      resultSummary = `refund_logged:${refEnt.id || event}`;
     }
 
     if (processedLog) {

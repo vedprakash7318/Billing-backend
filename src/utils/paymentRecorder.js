@@ -27,11 +27,14 @@ async function recordPaymentEvent({
   razorpaySubscriptionId = '',
   verifiedVia = 'SIGNATURE',
   notes = '',
+  eventCreatedAt = null,
 }) {
   try {
     const cleanPayId = razorpayPaymentId ? String(razorpayPaymentId).trim() : '';
     const cleanOrderId = razorpayOrderId ? String(razorpayOrderId).trim() : '';
     const cleanSubId = razorpaySubscriptionId ? String(razorpaySubscriptionId).trim() : '';
+    const parsedEventDate = eventCreatedAt ? new Date(eventCreatedAt) : null;
+    const validEventDate = parsedEventDate && !Number.isNaN(parsedEventDate.getTime()) ? parsedEventDate : null;
 
     const doc = {
       tenant: tenantId || null,
@@ -72,10 +75,13 @@ async function recordPaymentEvent({
         if (!updateSet.addOnOrder && existingByPayId.addOnOrder) {
           updateSet.addOnOrder = existingByPayId.addOnOrder;
         }
+        if (validEventDate && (existingByPayId.status !== 'SUCCESS' || !existingByPayId.invoiceNumber)) {
+          updateSet.createdAt = validEventDate;
+        }
         const updated = await PaymentRecord.findByIdAndUpdate(
           existingByPayId._id,
-          { $set: updateSet },
-          { new: true }
+          { $set: { ...updateSet, updatedAt: new Date() } },
+          { new: true, ...(updateSet.createdAt ? { timestamps: false } : {}) }
         );
         if (status === 'SUCCESS' && tenantId && (cleanOrderId || (type === 'AUTOPAY_VERIFICATION' && cleanSubId))) {
           await cleanupStalePendingDrafts({ tenantId, type, orderId: cleanOrderId, subId: cleanSubId });
@@ -97,8 +103,8 @@ async function recordPaymentEvent({
               razorpayPaymentId: { $in: ['', null] },
               $or: draftOrs,
             },
-            { $set: doc },
-            { new: true }
+            { $set: { ...doc, ...(validEventDate ? { createdAt: validEventDate, updatedAt: new Date() } : {}) } },
+            { new: true, ...(validEventDate ? { timestamps: false } : {}) }
           );
           if (promoted) {
             if (status === 'SUCCESS') {
@@ -111,8 +117,11 @@ async function recordPaymentEvent({
 
       const upserted = await PaymentRecord.findOneAndUpdate(
         { razorpayPaymentId: cleanPayId, type },
-        { $set: doc },
-        { upsert: true, new: true, setDefaultsOnInsert: true }
+        {
+          $set: { ...doc, ...(validEventDate ? { updatedAt: new Date() } : {}) },
+          ...(validEventDate ? { $setOnInsert: { createdAt: validEventDate } } : {}),
+        },
+        { upsert: true, new: true, setDefaultsOnInsert: true, ...(validEventDate ? { timestamps: false } : {}) }
       );
       if (status === 'SUCCESS' && tenantId && (cleanOrderId || (type === 'AUTOPAY_VERIFICATION' && cleanSubId))) {
         await cleanupStalePendingDrafts({ tenantId, type, orderId: cleanOrderId, subId: cleanSubId });
@@ -135,7 +144,10 @@ async function recordPaymentEvent({
       );
     }
 
-    return await PaymentRecord.create(doc);
+    return await PaymentRecord.create({
+      ...doc,
+      ...(validEventDate ? { createdAt: validEventDate } : {}),
+    });
   } catch (err) {
     console.warn('recordPaymentEvent warning:', err.message);
     return null;
