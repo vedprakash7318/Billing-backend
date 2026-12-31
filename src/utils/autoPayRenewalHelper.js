@@ -128,11 +128,128 @@ function isAddonOnlyRazorpayInvoice(inv, planPrice = 0) {
   if (inv.billing_start || inv.billing_end) return false;
   if (Array.isArray(inv.line_items) && inv.line_items.length > 0) {
     return inv.line_items.every(
-      (li) => li.type === 'addon' || /mandate\s*verification/i.test(String(li.name || ''))
+      (li) => li.type === 'addon' || /mandate\s*verification|initial\s*activation|autopay\s*setup/i.test(String(li.name || ''))
     );
   }
-  if (/mandate\s*verification/i.test(String(inv.description || ''))) return true;
+  if (/mandate\s*verification|initial\s*activation|autopay\s*setup/i.test(String(inv.description || ''))) return true;
   return Number(inv.amount) === 100 && Number(planPrice) > 1;
+}
+
+function mapRazorpayPeriodForPlan(durationType, durationValue = 1) {
+  const val = Math.max(1, Number(durationValue) || 1);
+  switch (durationType) {
+    case 'MINUTES':
+      return { period: 'weekly', interval: 1 };
+    case 'DAILY':
+      return val >= 7 ? { period: 'daily', interval: val } : val >= 2 ? { period: 'weekly', interval: 1 } : null;
+    case 'WEEKLY':
+      return { period: 'weekly', interval: val };
+    case 'MONTHLY':
+      return { period: 'monthly', interval: val };
+    case 'YEARLY':
+      return { period: 'yearly', interval: val };
+    case 'CUSTOM_DAYS':
+      if (val % 30 === 0) return { period: 'monthly', interval: val / 30 };
+      if (val % 7 === 0) return { period: 'weekly', interval: val / 7 };
+      return val >= 7 ? { period: 'daily', interval: val } : val >= 2 ? { period: 'weekly', interval: 1 } : null;
+    default:
+      return { period: 'monthly', interval: 1 };
+  }
+}
+
+/**
+ * Computes Razorpay `start_at` so UPI AutoPay recurring debits attempt BEFORE the plan expires
+ * (respecting RBI/NPCI mandatory >= 24h Pre-Debit Notification window on multi-day plans).
+ */
+function computePreExpirySubscriptionStartAt({ endDate, billingDurationType = 'MONTHLY' }) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const endSec = endDate ? Math.floor(new Date(endDate).getTime() / 1000) : nowSec;
+  const totalWindowSec = Math.max(0, endSec - nowSec);
+  const minLeadSec = billingDurationType === 'MINUTES' ? 180 : 25 * 3600;
+  const preExpiryLeadSec =
+    billingDurationType === 'MINUTES'
+      ? 120
+      : totalWindowSec >= 48 * 3600
+        ? Math.min(36 * 3600, Math.floor(totalWindowSec * 0.45))
+        : 0;
+  const startAt = Math.max(nowSec + minLeadSec, endSec - preExpiryLeadSec);
+  return { startAt, nextDebitDate: new Date(startAt * 1000) };
+}
+
+/**
+ * Creates a single Razorpay Subscription that charges exact initial plan price upfront via addon
+ * and activates recurring AutoPay before cycle expiry (no second checkout required).
+ */
+async function createCombinedPlanAutoPaySubscription({
+  razorpay,
+  keyId,
+  plan,
+  projectedEndDate,
+  billingDurationType,
+  billingDurationValue,
+  amountInPaise,
+  cycleLabel,
+  businessName = '',
+  tenantId = null,
+  notes = {},
+}) {
+  const razorpayPeriod = mapRazorpayPeriodForPlan(billingDurationType, billingDurationValue);
+  if (!razorpayPeriod) return null;
+
+  const rzpPlan = await getOrCreateRazorpayPlan({
+    razorpay,
+    keyId,
+    plan,
+    razorpayPeriod,
+    amountInPaise,
+    cycleLabel,
+    businessName,
+    tenantId,
+  });
+
+  const { startAt, nextDebitDate } = computePreExpirySubscriptionStartAt({
+    endDate: projectedEndDate,
+    billingDurationType,
+  });
+
+  const totalCount =
+    billingDurationType === 'MINUTES'
+      ? 3
+      : razorpayPeriod.period === 'yearly'
+        ? 5
+        : razorpayPeriod.period === 'monthly'
+          ? 24
+          : 52;
+
+  const rzpSub = await razorpay.subscriptions.create({
+    plan_id: rzpPlan.id,
+    total_count: totalCount,
+    quantity: 1,
+    customer_notify: 1,
+    start_at: startAt,
+    addons: [
+      {
+        item: {
+          name: `${plan.name} — Initial Activation & AutoPay Setup`,
+          amount: amountInPaise,
+          currency: plan.currency || 'INR',
+        },
+      },
+    ],
+    notes: {
+      tenantId: tenantId ? tenantId.toString() : '',
+      storeName: businessName,
+      planId: plan._id.toString(),
+      planName: plan.name,
+      authAmount: String(Math.max(1, Math.round(amountInPaise / 100))),
+      isAddonActivation: '1',
+      amount: String(plan.price),
+      cycle: cycleLabel,
+      ...notes,
+    },
+  });
+
+  return { rzpPlan, rzpSub, startAt, nextDebitDate };
 }
 
 function formatPaymentMethodFromRazorpay(rzpPayment, fallback = 'RAZORPAY') {
@@ -343,6 +460,8 @@ async function activateOneTimeOrderSubscription({
   performedByName = '',
   amountInPaise = null,
   paymentMethodLabel = 'RAZORPAY',
+  enableAutoPaySubId = '',
+  enableAutoPayNextDebitAt = null,
   asyncEmail = false,
 }) {
   if (!tenantId || !planId || !razorpayPaymentId) {
@@ -395,6 +514,7 @@ async function activateOneTimeOrderSubscription({
     );
 
     const isPaidNewPlan = plan.planType !== 'FREE_TRIAL' && plan.planType !== 'FREE' && Number(plan.price) > 0;
+    const cleanEnableSubId = enableAutoPaySubId ? String(enableAutoPaySubId).trim() : '';
     const hadActiveSamePlanMandate =
       Boolean(tenant.isAutoPayEnabled) &&
       tenant.autoPayStatus === 'ACTIVE' &&
@@ -402,8 +522,13 @@ async function activateOneTimeOrderSubscription({
       String(tenant.autoPayPlan) === String(plan._id);
 
     let cancelledPreviousSub = true;
-    // If switching plans while another Razorpay Subscription mandate exists, cancel old mandate synchronously
-    if (tenant.isAutoPayEnabled && !hadActiveSamePlanMandate && tenant.razorpaySubscriptionId) {
+    // If switching plans or setting up a fresh combined AutoPay subscription while another exists, cancel old mandate synchronously
+    if (
+      tenant.razorpaySubscriptionId &&
+      cleanEnableSubId !== String(tenant.razorpaySubscriptionId) &&
+      tenant.isAutoPayEnabled &&
+      !hadActiveSamePlanMandate
+    ) {
       try {
         const { client: rzp } = await getRazorpayClientAndCreds();
         await cancelRazorpaySubscriptionSafely(rzp, tenant.razorpaySubscriptionId, false);
@@ -413,7 +538,30 @@ async function activateOneTimeOrderSubscription({
       }
     }
 
-    const keepAutoPay = isPaidNewPlan && hadActiveSamePlanMandate;
+    const keepAutoPay = isPaidNewPlan && (Boolean(cleanEnableSubId) || hadActiveSamePlanMandate);
+    const activeAutoPaySubId = cleanEnableSubId || (hadActiveSamePlanMandate ? tenant.razorpaySubscriptionId || '' : '');
+    let resolvedNextDebit = enableAutoPayNextDebitAt ? new Date(enableAutoPayNextDebitAt) : null;
+    let resolvedRzpStatus = tenant.autoPayRazorpayStatus || '';
+    if (isPaidNewPlan && cleanEnableSubId) {
+      resolvedRzpStatus = 'active';
+      try {
+        const { client: rzp } = await getRazorpayClientAndCreds();
+        const rzpSubInfo = await rzp.subscriptions.fetch(cleanEnableSubId);
+        if (rzpSubInfo) {
+          if (rzpSubInfo.status) resolvedRzpStatus = rzpSubInfo.status;
+          const unixTs = rzpSubInfo.charge_at || rzpSubInfo.current_end || rzpSubInfo.start_at;
+          if (unixTs) resolvedNextDebit = new Date(Number(unixTs) * 1000);
+        }
+      } catch {}
+    }
+
+    const billingDurationType = plan.autoPayRenewalDurationType || plan.durationType;
+    const billingDurationValue = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
+    const autoPayCycleLabel = formatDurationLabel(billingDurationType, billingDurationValue);
+    if (isPaidNewPlan && cleanEnableSubId && !resolvedNextDebit) {
+      resolvedNextDebit = computePreExpirySubscriptionStartAt({ endDate, billingDurationType }).nextDebitDate;
+    }
+
     const paidAmount =
       amountInPaise !== null && Number(amountInPaise) > 0
         ? Math.round(Number(amountInPaise) / 100)
@@ -439,15 +587,17 @@ async function activateOneTimeOrderSubscription({
       amountPaid: paidAmount,
       stackedPreviousDays,
       planDays,
-      paymentMethod: 'RAZORPAY',
+      paymentMethod: keepAutoPay ? 'UPI' : 'RAZORPAY',
       razorpayOrderId: razorpayOrderId || '',
-      razorpaySubscriptionId: keepAutoPay ? (tenant.razorpaySubscriptionId || '') : '',
+      razorpaySubscriptionId: keepAutoPay ? activeAutoPaySubId : '',
       autoRenew: keepAutoPay,
       isAutoPayEnabled: keepAutoPay,
       autopayStatus: keepAutoPay ? 'ACTIVE' : (tenant.autoPayStatus === 'CANCELLED' || tenant.autoPayStatus === 'REVOKED' ? tenant.autoPayStatus : 'INACTIVE'),
-      autoPayMandateId: keepAutoPay ? tenant.autoPayMandateId : undefined,
+      autoPayMandateId: keepAutoPay ? (activeAutoPaySubId || tenant.autoPayMandateId || razorpayPaymentId) : undefined,
       transactionRef: razorpayPaymentId,
-      notes: `Razorpay Order: ${razorpayOrderId || 'N/A'} | Payment: ${razorpayPaymentId} | Paid on ${formatISTDate(new Date())}`,
+      notes: cleanEnableSubId
+        ? `Plan "${plan.name}" activated with AutoPay (${cleanEnableSubId}) | Payment: ${razorpayPaymentId}`
+        : `Razorpay Order: ${razorpayOrderId || 'N/A'} | Payment: ${razorpayPaymentId} | Paid on ${formatISTDate(new Date())}`,
     });
     subCreated = true;
 
@@ -456,7 +606,22 @@ async function activateOneTimeOrderSubscription({
     tenant.graceEndDate = null;
     tenant.dataRetentionUntil = dataRetentionUntil;
 
-    if (!keepAutoPay) {
+    if (keepAutoPay && cleanEnableSubId) {
+      tenant.isAutoPayEnabled = true;
+      tenant.autoPayStatus = 'ACTIVE';
+      tenant.autoPayMandateId = cleanEnableSubId;
+      tenant.razorpaySubscriptionId = cleanEnableSubId;
+      tenant.autoPayPlan = plan._id;
+      tenant.autoPayPlanName = plan.name;
+      tenant.autoPayAmount = Number(plan.price || paidAmount || 0);
+      tenant.autoPayCycle = autoPayCycleLabel;
+      tenant.autoPayMethod = paymentMethodLabel || 'UPI AutoPay';
+      tenant.autoPayAuthorizedAt = new Date();
+      tenant.autoPayNextDebitAt = resolvedNextDebit || endDate;
+      tenant.autoPayRazorpayStatus = resolvedRzpStatus || 'active';
+      tenant.autoPayFailureReason = null;
+      tenant.autoPayPaymentUrl = '';
+    } else if (!keepAutoPay) {
       const staleSubId = tenant.razorpaySubscriptionId;
       let staleCancelled = cancelledPreviousSub;
       if (staleSubId && !tenant.isAutoPayEnabled && (tenant.autoPayStatus === 'PAYMENT_FAILED' || !hadActiveSamePlanMandate)) {
@@ -507,8 +672,11 @@ async function activateOneTimeOrderSubscription({
       cycleLabel: formatDurationLabel(plan.durationType, plan.durationValue),
       razorpayPaymentId,
       razorpayOrderId: razorpayOrderId || '',
+      razorpaySubscriptionId: keepAutoPay ? activeAutoPaySubId : '',
       verifiedVia,
-      notes: `Plan "${plan.name}" activated (${newSub._id})`,
+      notes: cleanEnableSubId
+        ? `Plan "${plan.name}" activated + UPI AutoPay ON (${cleanEnableSubId})`
+        : `Plan "${plan.name}" activated (${newSub._id})`,
     });
 
     await cache.del(`sub_overview_${tenantId}`);
@@ -1898,8 +2066,9 @@ async function reconcileTenantPendingPayments(
   };
 
   for (const draft of targetDrafts) {
-    if (draft.type === 'AUTOPAY_VERIFICATION' && draft.razorpaySubscriptionId) {
+    if ((draft.type === 'AUTOPAY_VERIFICATION' || draft.type === 'PLAN_PURCHASE') && draft.razorpaySubscriptionId) {
       const sId = draft.razorpaySubscriptionId;
+      const isCombinedPlanPurchase = draft.type === 'PLAN_PURCHASE';
       const [rzpSub, invList] = await Promise.all([
         razorpay.subscriptions.fetch(sId).catch(() => null),
         razorpay.invoices.all({ subscription_id: sId, count: 10 }).catch(() => ({ items: [] })),
@@ -1944,6 +2113,28 @@ async function reconcileTenantPendingPayments(
       if ((authPay && authPay.status === 'captured') || (rzpSub && ['authenticated', 'active'].includes(rzpSub.status))) {
         const planId = rzpSub?.notes?.planId || draft.plan || tenant.currentSubscription?.plan?._id;
         const plan = planId ? await Plan.findById(planId) : null;
+        if (isCombinedPlanPurchase) {
+          if (plan) {
+            const payId = authPay?.id || cleanPayId || sId;
+            const res = await activateOneTimeOrderSubscription({
+              tenantId: tenant._id,
+              planId: plan._id,
+              razorpayOrderId: authPay?.order_id || '',
+              razorpayPaymentId: payId,
+              verifiedVia: 'RAZORPAY_RECOVERY',
+              performedByName: performedBy,
+              amountInPaise: authPay?.amount || null,
+              paymentMethodLabel: formatPaymentMethodFromRazorpay(authPay, 'UPI AutoPay'),
+              enableAutoPaySubId: sId,
+              asyncEmail: true,
+            });
+            await cleanupStalePendingDrafts({ tenantId: tenant._id, type: 'PLAN_PURCHASE', subId: sId });
+            resolved.push({ type: 'PLAN_PURCHASE', status: 'SUCCESS', paymentId: payId, subscriptionId: sId, ...res });
+            finalStatus = 'SUCCESS';
+            finalMessage = `Plan "${plan.name}" activated with UPI AutoPay ON!`;
+            continue;
+          }
+        } else {
         const alreadyNewerMandate =
           tenant.isAutoPayEnabled &&
           tenant.autoPayStatus === 'ACTIVE' &&
@@ -1974,6 +2165,7 @@ async function reconcileTenantPendingPayments(
           finalMessage = `UPI AutoPay mandate activated for ${plan.name}!`;
           continue;
         }
+        }
       }
 
       if (pendingPay) {
@@ -1984,22 +2176,22 @@ async function reconcileTenantPendingPayments(
           ownerName: tenant.owner?.name || tenant.businessName,
           email: tenant.email || tenant.owner?.email || '',
           phone: tenant.phone || tenant.owner?.phone || '',
-          type: 'AUTOPAY_VERIFICATION',
+          type: draft.type,
           status: 'PENDING',
-          amount: 1,
+          amount: pendingPay.amount ? Math.round(Number(pendingPay.amount) / 100) : (draft.amount || 1),
           paymentMethod: formatPaymentMethodFromRazorpay(pendingPay, 'UPI AutoPay'),
           planName: draft.planName || rzpSub?.notes?.planName || '',
           razorpayPaymentId: pendingPay.id,
           razorpayOrderId: pendingPay.order_id || '',
           razorpaySubscriptionId: sId,
           verifiedVia: 'RAZORPAY_SYNC',
-          notes: 'UPI AutoPay mandate authorization pending confirmation from your UPI app/bank.',
+          notes: 'UPI AutoPay authorization pending confirmation from your UPI app/bank.',
         });
-        await cleanupStalePendingDrafts({ tenantId: tenant._id, type: 'AUTOPAY_VERIFICATION', subId: sId });
-        resolved.push({ type: 'AUTOPAY_VERIFICATION', status: 'PENDING', paymentId: pendingPay.id });
+        await cleanupStalePendingDrafts({ tenantId: tenant._id, type: draft.type, subId: sId });
+        resolved.push({ type: draft.type, status: 'PENDING', paymentId: pendingPay.id });
         if (finalStatus !== 'SUCCESS') {
           finalStatus = 'PENDING';
-          finalMessage = 'UPI AutoPay verification bank se pending hai. Thodi der baad Sync Status check karein.';
+          finalMessage = 'UPI AutoPay confirmation bank se pending hai. Thodi der baad Sync Status check karein.';
         }
         continue;
       }
@@ -2022,9 +2214,9 @@ async function reconcileTenantPendingPayments(
             ownerName: tenant.owner?.name || tenant.businessName,
             email: tenant.email || tenant.owner?.email || '',
             phone: tenant.phone || tenant.owner?.phone || '',
-            type: 'AUTOPAY_VERIFICATION',
+            type: draft.type,
             status: 'FAILED',
-            amount: 1,
+            amount: failedPay?.amount ? Math.round(Number(failedPay.amount) / 100) : (draft.amount || 1),
             paymentMethod: formatPaymentMethodFromRazorpay(failedPay, 'UPI AutoPay'),
             planName: draft.planName || rzpSub?.notes?.planName || '',
             razorpayPaymentId: fPayId,
@@ -2034,8 +2226,8 @@ async function reconcileTenantPendingPayments(
             notes: errMsg,
           });
         }
-        await cleanupStalePendingDrafts({ tenantId: tenant._id, type: 'AUTOPAY_VERIFICATION', subId: sId });
-        resolved.push({ type: 'AUTOPAY_VERIFICATION', status: 'FAILED', paymentId: fPayId, message: errMsg });
+        await cleanupStalePendingDrafts({ tenantId: tenant._id, type: draft.type, subId: sId });
+        resolved.push({ type: draft.type, status: 'FAILED', paymentId: fPayId, message: errMsg });
         if (finalStatus !== 'SUCCESS' && finalStatus !== 'PENDING') {
           finalStatus = 'FAILED';
           finalMessage = errMsg;
@@ -2530,28 +2722,96 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
   };
 }
 
+async function applyInitialAutoPayToProvisionedStore({
+  tenantId,
+  subscriptionId,
+  subEndDate,
+  plan,
+  rzpSubscriptionId,
+  paymentMethodLabel = 'UPI AutoPay',
+  rzpSubObj = null,
+}) {
+  if (!tenantId || !subscriptionId || !plan || !rzpSubscriptionId) return null;
+  const bDurType = plan.autoPayRenewalDurationType || plan.durationType;
+  const bDurVal = plan.autoPayRenewalDurationValue || plan.durationValue || 1;
+  let nextDebitDate = computePreExpirySubscriptionStartAt({
+    endDate: subEndDate,
+    billingDurationType: bDurType,
+  }).nextDebitDate;
+  let rzpSub = rzpSubObj;
+  if (!rzpSub) {
+    try {
+      const { client: rzp } = await getRazorpayClientAndCreds();
+      rzpSub = await rzp.subscriptions.fetch(rzpSubscriptionId);
+    } catch {}
+  }
+  const unixTs = rzpSub?.charge_at || rzpSub?.current_end || rzpSub?.start_at;
+  if (unixTs) nextDebitDate = new Date(Number(unixTs) * 1000);
+
+  await Promise.all([
+    Tenant.updateOne(
+      { _id: tenantId },
+      {
+        $set: {
+          isAutoPayEnabled: true,
+          autoPayStatus: 'ACTIVE',
+          autoPayMandateId: rzpSubscriptionId,
+          razorpaySubscriptionId: rzpSubscriptionId,
+          autoPayPlan: plan._id,
+          autoPayPlanName: plan.name,
+          autoPayAmount: Number(plan.price || 0),
+          autoPayCycle: formatDurationLabel(bDurType, bDurVal),
+          autoPayMethod: paymentMethodLabel || 'UPI AutoPay',
+          autoPayAuthorizedAt: new Date(),
+          autoPayNextDebitAt: nextDebitDate,
+          autoPayRazorpayStatus: rzpSub?.status || 'active',
+        },
+      }
+    ),
+    Subscription.updateOne(
+      { _id: subscriptionId },
+      {
+        $set: {
+          paymentMode: 'AUTOPAY',
+          razorpaySubscriptionId: rzpSubscriptionId,
+          autoRenew: true,
+          isAutoPayEnabled: true,
+          autopayStatus: 'ACTIVE',
+          autoPayMandateId: rzpSubscriptionId,
+        },
+      }
+    ),
+  ]);
+  return { nextDebitDate, cycleLabel: formatDurationLabel(bDurType, bDurVal) };
+}
+
 /**
  * Provisions a pending public website signup payment idempotently (used by both Webhook & Scheduler API sync).
  */
 async function recoverPendingPublicPurchase({
-  razorpayOrderId,
+  razorpayOrderId = '',
+  razorpaySubscriptionId = '',
   paymentId,
   paymentMethodLabel = 'RAZORPAY',
   paymentCreatedAt = null,
   verifiedVia = 'RAZORPAY_RECOVERY',
   sourceLabel = 'Website Purchase (Auto-Synced)',
 }) {
-  if (!razorpayOrderId || !paymentId) {
+  if ((!razorpayOrderId && !razorpaySubscriptionId) || !paymentId) {
     return { recovered: false, reason: 'missing_ids' };
   }
 
-  const lockAcquired = await acquirePaymentExecutionLock('PUBLIC_STORE_SIGNUP', razorpayOrderId);
+  const lockKey = razorpaySubscriptionId || razorpayOrderId;
+  const lockAcquired = await acquirePaymentExecutionLock('PUBLIC_STORE_SIGNUP', lockKey);
   if (!lockAcquired) {
     return { recovered: false, reason: 'already_processing' };
   }
 
   try {
-    const pending = await PendingPurchase.findOne({ razorpayOrderId });
+    const pendingQuery = razorpaySubscriptionId
+      ? { $or: [{ razorpaySubscriptionId }, ...(razorpayOrderId ? [{ razorpayOrderId }] : [])] }
+      : { razorpayOrderId };
+    const pending = await PendingPurchase.findOne(pendingQuery);
     if (!pending) return { recovered: false, reason: 'pending_not_found' };
     if (pending.status !== 'PENDING') {
       return { recovered: false, alreadyProcessed: true, tenantId: pending.completedTenant || null };
@@ -2572,6 +2832,9 @@ async function recoverPendingPublicPurchase({
       };
     }
 
+    const effectiveSubId = String(razorpaySubscriptionId || pending.razorpaySubscriptionId || '').trim();
+    const isAutoPaySignup = Boolean(pending.enableAutoPay && effectiveSubId);
+
     const tempPwd = crypto.randomBytes(6).toString('base64url');
     const { user, tenant: newTenant, subscription: newSub } = await provisionStoreAndSubscription({
       businessName: pending.businessName,
@@ -2586,15 +2849,26 @@ async function recoverPendingPublicPurchase({
       gstin: pending.gstin,
       plan,
       paymentStatus: 'PAID',
-      paymentMethod: paymentMethodLabel || 'RAZORPAY',
+      paymentMethod: isAutoPaySignup ? 'UPI' : (paymentMethodLabel || 'RAZORPAY'),
       amountPaid: plan.price,
       transactionRef: paymentId,
       razorpayOrderId,
-      notes: `${sourceLabel} (Order: ${razorpayOrderId})`,
+      notes: `${sourceLabel} (${isAutoPaySignup ? `AutoPay Sub: ${effectiveSubId}` : `Order: ${razorpayOrderId}`})`,
       performedBy: pending.email,
     });
 
     await User.updateOne({ _id: user._id }, { $set: { passwordHash: pending.passwordHash } });
+    if (isAutoPaySignup) {
+      await applyInitialAutoPayToProvisionedStore({
+        tenantId: newTenant._id,
+        subscriptionId: newSub._id,
+        subEndDate: newSub.endDate,
+        plan,
+        rzpSubscriptionId: effectiveSubId,
+        paymentMethodLabel,
+      });
+    }
+
     await PendingPurchase.updateOne(
       { _id: pending._id },
       { $set: { status: 'COMPLETED', completedTenant: newTenant._id, completedAt: new Date() } }
@@ -2616,8 +2890,9 @@ async function recoverPendingPublicPurchase({
       cycleLabel: formatDurationLabel(plan.durationType, plan.durationValue),
       razorpayPaymentId: paymentId,
       razorpayOrderId,
+      razorpaySubscriptionId: isAutoPaySignup ? effectiveSubId : '',
       verifiedVia,
-      notes: `${sourceLabel}: Store Activated`,
+      notes: `${sourceLabel}: Store Activated${isAutoPaySignup ? ' + UPI AutoPay ON' : ''}`,
       eventCreatedAt: paymentCreatedAt,
     });
 
@@ -2637,7 +2912,7 @@ async function recoverPendingPublicPurchase({
       endDate: newSub.endDate,
       amountPaid: plan.price,
       paymentRef: paymentId,
-      paymentModeLabel: 'One-Time Payment (Razorpay)',
+      paymentModeLabel: isAutoPaySignup ? 'UPI AutoPay (Active)' : 'One-Time Payment (Razorpay)',
       billingCycle: formatDurationLabel(plan.durationType, plan.durationValue),
       invoiceNumber: invBundle?.invoiceNumber || '',
       attachmentBase64: invBundle?.attachmentBase64 || '',
@@ -2658,12 +2933,12 @@ async function recoverPendingPublicPurchase({
 
     return { recovered: true, tenantId: newTenant._id, subscriptionId: newSub._id };
   } finally {
-    await releasePaymentExecutionLock('PUBLIC_STORE_SIGNUP', razorpayOrderId);
+    await releasePaymentExecutionLock('PUBLIC_STORE_SIGNUP', lockKey);
   }
 }
 
 /**
- * Webhook-less background sync for interrupted public website signups via Razorpay Orders API.
+ * Webhook-less background sync for interrupted public website signups via Razorpay Orders & Subscriptions APIs.
  */
 async function reconcilePendingPublicPurchases({ now = new Date() } = {}) {
   const cutoffRecent = new Date(now.getTime() - 20 * 1000);
@@ -2683,20 +2958,56 @@ async function reconcilePendingPublicPurchases({ now = new Date() } = {}) {
 
   for (const p of pendings) {
     try {
-      const ordPays = await razorpay.orders.fetchPayments(p.razorpayOrderId).catch(() => null);
-      const items = Array.isArray(ordPays?.items) ? ordPays.items : [];
-      let settled = items.find((x) => x.status === 'captured') || null;
-      if (!settled) {
-        const authP = items.find((x) => x.status === 'authorized');
-        if (authP?.id) {
-          const cap = await ensureRazorpayPaymentCaptured(razorpay, authP);
-          if (cap?.status === 'captured') settled = cap;
+      let settled = null;
+      let items = [];
+      let resolvedOrdId = p.razorpayOrderId || '';
+
+      if (p.razorpaySubscriptionId && String(p.razorpayOrderId || '').startsWith('sub_pending_')) {
+        const invList = await razorpay.invoices.all({ subscription_id: p.razorpaySubscriptionId, count: 10 }).catch(() => null);
+        for (const inv of invList?.items || []) {
+          if (inv.order_id) {
+            const ordPays = await razorpay.orders.fetchPayments(inv.order_id).catch(() => null);
+            const listItems = Array.isArray(ordPays?.items) ? ordPays.items : [];
+            items.push(...listItems);
+            if (!settled) {
+              settled = listItems.find((x) => x.status === 'captured') || null;
+              if (!settled) {
+                const authP = listItems.find((x) => x.status === 'authorized');
+                if (authP?.id) {
+                  const cap = await ensureRazorpayPaymentCaptured(razorpay, authP);
+                  if (cap?.status === 'captured') settled = cap;
+                }
+              }
+              if (settled) resolvedOrdId = inv.order_id;
+            }
+          }
+          if (!settled && inv.payment_id) {
+            let payObj = await razorpay.payments.fetch(inv.payment_id).catch(() => null);
+            if (payObj?.status === 'authorized') payObj = await ensureRazorpayPaymentCaptured(razorpay, payObj);
+            if (payObj?.status === 'captured') {
+              settled = payObj;
+              if (payObj.order_id) resolvedOrdId = payObj.order_id;
+            }
+          }
+        }
+      } else {
+        const ordPays = await razorpay.orders.fetchPayments(p.razorpayOrderId).catch(() => null);
+        items = Array.isArray(ordPays?.items) ? ordPays.items : [];
+        settled = items.find((x) => x.status === 'captured') || null;
+        if (!settled) {
+          const authP = items.find((x) => x.status === 'authorized');
+          if (authP?.id) {
+            const cap = await ensureRazorpayPaymentCaptured(razorpay, authP);
+            if (cap?.status === 'captured') settled = cap;
+          }
         }
       }
+
       if (settled?.id) {
         const methodLabel = formatPaymentMethodFromRazorpay(settled, 'RAZORPAY');
         const res = await recoverPendingPublicPurchase({
-          razorpayOrderId: p.razorpayOrderId,
+          razorpayOrderId: resolvedOrdId,
+          razorpaySubscriptionId: p.razorpaySubscriptionId || '',
           paymentId: settled.id,
           paymentMethodLabel: methodLabel,
           paymentCreatedAt: settled.created_at ? new Date(Number(settled.created_at) * 1000) : null,
@@ -2722,12 +3033,16 @@ module.exports = {
   calculateStackedDatesForTenant,
   cancelRazorpaySubscriptionSafely,
   getOrCreateRazorpayPlan,
+  mapRazorpayPeriodForPlan,
+  computePreExpirySubscriptionStartAt,
+  createCombinedPlanAutoPaySubscription,
   finalizeInvoiceAndConfirmationEmail,
   activateOneTimeOrderSubscription,
   fulfillAddOnOrder,
   activateAutoPayMandateRecord,
   processAutoPayRenewal,
   sendLifecycleEmailOnce,
+  applyInitialAutoPayToProvisionedStore,
   recoverPendingPublicPurchase,
   reconcilePendingPublicPurchases,
   reconcileTenantAutoPayFromRazorpay,
@@ -2736,4 +3051,5 @@ module.exports = {
   pollRazorpayPaymentStatus,
   isAddonOnlyRazorpayInvoice,
   formatPaymentMethodFromRazorpay,
+  ensureRazorpayPaymentCaptured,
 };

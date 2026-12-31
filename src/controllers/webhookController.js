@@ -252,13 +252,48 @@ exports.handleRazorpayWebhook = async (req, res) => {
       }
     }
 
-    // 3B. subscription.activated -> First subscription payment active / enable software access
-    else if (event === 'subscription.activated' && tenant) {
-      if (isStaleSubscriptionWebhook(tenant, subId)) {
+    // 3B. subscription.activated -> First subscription payment active / enable software access (or recover 1-step public signup)
+    else if (
+      event === 'subscription.activated' &&
+      (tenant || (notes.type === 'PUBLIC_STORE_SIGNUP_AUTOPAY' && subId && payment?.id))
+    ) {
+      if (!tenant && notes.type === 'PUBLIC_STORE_SIGNUP_AUTOPAY' && subId && payment?.id) {
+        let actPay = payment;
+        if (actPay.status === 'authorized') {
+          try {
+            const { client: razorpay } = await getRazorpayClientAndCreds();
+            const cap = await razorpay.payments.capture(actPay.id, actPay.amount, actPay.currency || 'INR').catch(() => null);
+            if (cap?.id) actPay = cap;
+            else {
+              const refetched = await razorpay.payments.fetch(actPay.id).catch(() => null);
+              if (refetched?.id) actPay = refetched;
+            }
+          } catch {}
+        }
+        if (!['authorized', 'created', 'failed'].includes(actPay?.status)) {
+          const pubRes = await recoverPendingPublicPurchase({
+            razorpayOrderId: actPay.order_id || '',
+            razorpaySubscriptionId: subId,
+            paymentId: actPay.id,
+            paymentMethodLabel: formatPaymentMethodFromRazorpay(actPay, 'UPI AutoPay'),
+            paymentCreatedAt: actPay.created_at ? new Date(Number(actPay.created_at) * 1000) : null,
+            verifiedVia: 'WEBHOOK_RECOVERY',
+            sourceLabel: 'Website Purchase (AutoPay Webhook Recovery)',
+          });
+          if (pubRes.tenantId) processedLog.tenant = pubRes.tenantId;
+          resultSummary = pubRes.recovered
+            ? `public_autopay_activated_recovered:${pubRes.tenantId}`
+            : `public_autopay_activated_skipped:${pubRes.reason || 'done'}`;
+        } else {
+          resultSummary = `public_autopay_awaiting_capture:${actPay?.id || subId}`;
+        }
+      } else if (notes.type !== 'COMBINED_PLAN_AUTOPAY' && isStaleSubscriptionWebhook(tenant, subId)) {
         resultSummary = `ignored_stale_activated:${subId}`;
       } else {
         const userExplicitlyStopped =
-          !tenant.isAutoPayEnabled && ['CANCELLED', 'REVOKED', 'PAUSED'].includes(tenant.autoPayStatus);
+          notes.type !== 'COMBINED_PLAN_AUTOPAY' &&
+          !tenant.isAutoPayEnabled &&
+          ['CANCELLED', 'REVOKED', 'PAUSED'].includes(tenant.autoPayStatus);
         let actPayment = payment;
         if (actPayment?.id && actPayment.status === 'authorized') {
           try {
@@ -299,6 +334,24 @@ exports.handleRazorpayWebhook = async (req, res) => {
                 ? new Date(Number(invoiceEntity.paid_at) * 1000)
                 : null,
             source: 'WEBHOOK',
+          });
+        } else if (
+          notes.type === 'COMBINED_PLAN_AUTOPAY' &&
+          notes.planId &&
+          actPayment?.id &&
+          !['authorized', 'created', 'failed'].includes(actPayment?.status)
+        ) {
+          await activateOneTimeOrderSubscription({
+            tenantId: tenant._id,
+            planId: notes.planId,
+            razorpayOrderId: actPayment.order_id || '',
+            razorpayPaymentId: actPayment.id,
+            verifiedVia: 'WEBHOOK',
+            amountInPaise: actPayment.amount,
+            paymentMethodLabel: formatPaymentMethodFromRazorpay(actPayment, 'UPI AutoPay'),
+            enableAutoPaySubId: subId || tenant.razorpaySubscriptionId || '',
+            enableAutoPayNextDebitAt: subEntity?.charge_at ? new Date(Number(subEntity.charge_at) * 1000) : null,
+            asyncEmail: true,
           });
         } else {
           if (!userExplicitlyStopped) {
@@ -902,6 +955,8 @@ exports.handleRazorpayWebhook = async (req, res) => {
         );
       const isInitialVerificationCharge =
         event !== 'subscription.charged' &&
+        orderNotes.type !== 'COMBINED_PLAN_AUTOPAY' &&
+        orderNotes.type !== 'PUBLIC_STORE_SIGNUP_AUTOPAY' &&
         (orderNotes.type === 'UPI_AUTOPAY_MANDATE' ||
           isAddonOnlyInvoice ||
           isAlreadyAuthCharge ||
@@ -911,7 +966,54 @@ exports.handleRazorpayWebhook = async (req, res) => {
             !invoiceEntity &&
             subEntity?.status !== 'active'));
 
-      if (isInitialVerificationCharge) {
+      const resolvedSubForPayment =
+        subId || paymentEntity?.subscription_id || invoiceEntity?.subscription_id || orderNotes.subscriptionId || '';
+
+      if (
+        orderNotes.type === 'COMBINED_PLAN_AUTOPAY' &&
+        (orderNotes.tenantId || tenant?._id) &&
+        orderNotes.planId &&
+        effectivePaymentId
+      ) {
+        const combTenantId = orderNotes.tenantId || tenant._id;
+        const actRes = await activateOneTimeOrderSubscription({
+          tenantId: combTenantId,
+          planId: orderNotes.planId,
+          razorpayOrderId: effectiveOrderId,
+          razorpayPaymentId: effectivePaymentId,
+          verifiedVia: 'WEBHOOK',
+          amountInPaise: effectiveAmount,
+          paymentMethodLabel: methodLabel,
+          enableAutoPaySubId: resolvedSubForPayment,
+          enableAutoPayNextDebitAt: subEntity?.charge_at ? new Date(Number(subEntity.charge_at) * 1000) : null,
+          asyncEmail: true,
+        });
+        resultSummary = actRes.activated
+          ? `combined_autopay_activated:${effectivePaymentId}`
+          : `combined_autopay_already_processed:${effectivePaymentId}`;
+      } else if (
+        orderNotes.type === 'PUBLIC_STORE_SIGNUP_AUTOPAY' &&
+        (resolvedSubForPayment || effectiveOrderId) &&
+        effectivePaymentId
+      ) {
+        const pubRes = await recoverPendingPublicPurchase({
+          razorpayOrderId: effectiveOrderId,
+          razorpaySubscriptionId: resolvedSubForPayment,
+          paymentId: effectivePaymentId,
+          paymentMethodLabel: methodLabel,
+          paymentCreatedAt: rzpEventCreatedAt,
+          verifiedVia: 'WEBHOOK_RECOVERY',
+          sourceLabel: 'Website Purchase (AutoPay Webhook Recovery)',
+        });
+        if (pubRes.tenantId) {
+          processedLog.tenant = pubRes.tenantId;
+        }
+        resultSummary = pubRes.recovered
+          ? `public_autopay_signup_recovered:${pubRes.tenantId}`
+          : pubRes.alreadyProcessed
+            ? 'public_autopay_signup_already_provisioned'
+            : `public_autopay_signup_skipped:${pubRes.reason || 'not_found'}`;
+      } else if (isInitialVerificationCharge) {
         if ((orderNotes.tenantId || tenant?._id) && (orderNotes.planId || tenant?.currentSubscription?.plan?._id) && effectivePaymentId && !isAlreadyAuthCharge) {
           const authTenant = tenant || (await Tenant.findById(orderNotes.tenantId).populate('owner', 'name email phone').populate('currentSubscription'));
           const authPlanId = orderNotes.planId || authTenant?.currentSubscription?.plan?._id || authTenant?.autoPayPlan;

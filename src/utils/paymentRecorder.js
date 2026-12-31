@@ -83,7 +83,7 @@ async function recordPaymentEvent({
           { $set: { ...updateSet, updatedAt: new Date() } },
           { new: true, ...(updateSet.createdAt ? { timestamps: false, overwriteImmutable: true } : {}) }
         );
-        if (status === 'SUCCESS' && tenantId && (cleanOrderId || (type === 'AUTOPAY_VERIFICATION' && cleanSubId))) {
+        if (status === 'SUCCESS' && tenantId && (cleanOrderId || ((type === 'AUTOPAY_VERIFICATION' || type === 'PLAN_PURCHASE') && cleanSubId))) {
           await cleanupStalePendingDrafts({ tenantId, type, orderId: cleanOrderId, subId: cleanSubId });
         }
         return updated;
@@ -92,7 +92,7 @@ async function recordPaymentEvent({
       if (tenantId && status !== 'PENDING') {
         const draftOrs = [];
         if (cleanOrderId) draftOrs.push({ razorpayOrderId: cleanOrderId });
-        if (type === 'AUTOPAY_VERIFICATION' && cleanSubId) draftOrs.push({ razorpaySubscriptionId: cleanSubId });
+        if ((type === 'AUTOPAY_VERIFICATION' || type === 'PLAN_PURCHASE') && cleanSubId) draftOrs.push({ razorpaySubscriptionId: cleanSubId });
 
         if (draftOrs.length > 0) {
           const promoted = await PaymentRecord.findOneAndUpdate(
@@ -123,7 +123,7 @@ async function recordPaymentEvent({
         },
         { upsert: true, new: true, setDefaultsOnInsert: true, ...(validEventDate ? { timestamps: false } : {}) }
       );
-      if (status === 'SUCCESS' && tenantId && (cleanOrderId || (type === 'AUTOPAY_VERIFICATION' && cleanSubId))) {
+      if (status === 'SUCCESS' && tenantId && (cleanOrderId || ((type === 'AUTOPAY_VERIFICATION' || type === 'PLAN_PURCHASE') && cleanSubId))) {
         await cleanupStalePendingDrafts({ tenantId, type, orderId: cleanOrderId, subId: cleanSubId });
       }
       return upserted;
@@ -158,7 +158,7 @@ async function cleanupStalePendingDrafts({ tenantId, type, orderId = '', subId =
   if (!tenantId) return;
   const ors = [];
   if (orderId) ors.push({ razorpayOrderId: orderId });
-  if (type === 'AUTOPAY_VERIFICATION' && subId) ors.push({ razorpaySubscriptionId: subId });
+  if ((type === 'AUTOPAY_VERIFICATION' || type === 'PLAN_PURCHASE') && subId) ors.push({ razorpaySubscriptionId: subId });
   if (ors.length === 0) return;
 
   await PaymentRecord.deleteMany({

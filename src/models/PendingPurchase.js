@@ -3,6 +3,8 @@ const mongoose = require('mongoose');
 const pendingPurchaseSchema = new mongoose.Schema(
   {
     razorpayOrderId: { type: String, required: true, unique: true, trim: true, index: true },
+    razorpaySubscriptionId: { type: String, trim: true, default: '', index: true },
+    enableAutoPay: { type: Boolean, default: false },
     plan: { type: mongoose.Schema.Types.ObjectId, ref: 'Plan', required: true },
     businessName: { type: String, required: true, trim: true },
     ownerName: { type: String, required: true, trim: true },
