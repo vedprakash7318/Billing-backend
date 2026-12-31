@@ -231,6 +231,7 @@ function evaluateAutoPayEligibility(tenant) {
     planId: plan._id,
     planName: plan.name,
     amount: Number(plan.price),
+    authAmount: Number(plan.price) >= 5 ? 5 : Math.max(1, Math.round(Number(plan.price) || 1)),
     durationType: billingDurationType,
     durationValue: billingDurationValue,
     initialDurationType: plan.durationType,
@@ -658,6 +659,7 @@ exports.getSubscriptionOverview = async (req, res) => {
         eligibilityReason: autoPayCheck.reason || '',
         targetPlanName: autoPayCheck.planName || null,
         targetAmount: autoPayCheck.amount || 0,
+        authAmount: autoPayCheck.authAmount ?? (Number(autoPayCheck.amount || tenant?.autoPayAmount || 0) >= 5 ? 5 : 1),
         targetCycle: autoPayCheck.cycleLabel || '',
         isIntroAutoPayPlan: Boolean(sub?.plan?.autoPayRenewalDurationType || autoPayCheck.isIntroAutoPayPlan),
         nextDebitDate: tenant?.autoPayNextDebitAt || autoPayCheck.nextDebitDate || null,
@@ -1640,6 +1642,10 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
     const currentSub = tenant.currentSubscription;
     const plan = currentSub.plan;
     const amountInPaise = Math.round(check.amount * 100);
+    // Razorpay default future-start UPI AutoPay auth fee is ₹5 (500 paise) — covers ₹2.36 fee on >=₹5 plans;
+    // capped at plan amount (e.g. ₹1 on ₹1 plans) so UPI mandate max_amount never fails.
+    const authAmountInPaise = amountInPaise >= 500 ? 500 : Math.max(100, amountInPaise);
+    const authAmountRupees = Math.max(1, Math.round(authAmountInPaise / 100));
 
     // Before cancelling any non-ACTIVE Razorpay subscription, reconcile first so any completed retry renews cleanly
     if (tenant.razorpaySubscriptionId && tenant.autoPayStatus !== 'ACTIVE') {
@@ -1711,13 +1717,12 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           quantity: 1,
           customer_notify: 1,
           start_at: startAt,
-          // Explicit ₹1 (100 paise) addon replaces Razorpay's default ₹5 future-start auth fee
-          // so ₹1 plans never fail with "Payment amount exceeds the maximum amount allowed."
+          // Explicit mandate verification addon (₹5 on >=₹5 plans, capped at plan price for ₹1–₹4 plans)
           addons: [
             {
               item: {
                 name: 'UPI AutoPay Mandate Verification',
-                amount: 100,
+                amount: authAmountInPaise,
                 currency: plan.currency || 'INR',
               },
             },
@@ -1728,7 +1733,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
             storeName: tenant.businessName,
             planId: plan._id.toString(),
             planName: plan.name,
-            authAmount: '1',
+            authAmount: String(authAmountRupees),
             amount: String(check.amount),
             cycle: check.cycleLabel,
           },
@@ -1744,7 +1749,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           phone: tenant.phone || req.user?.phone || '',
           type: 'AUTOPAY_VERIFICATION',
           status: 'PENDING',
-          amount: 1,
+          amount: authAmountRupees,
           currency: plan.currency || 'INR',
           paymentMethod: 'UPI AutoPay',
           planName: plan.name,
@@ -1760,8 +1765,8 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
           mode: 'SUBSCRIPTION',
           subscriptionId: rzpSub.id,
           razorpayPlanId: rzpPlan.id,
-          amount: 100,
-          authAmount: 1,
+          amount: authAmountInPaise,
+          authAmount: authAmountRupees,
           displayAmount: check.amount,
           cycleLabel: check.cycleLabel,
           nextDebitDate: new Date(startAt * 1000),
@@ -1785,7 +1790,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
     }
 
     // Fallback Order Mandate (only when Razorpay subscription creation isn't possible): include payment_capture: 1
-    const verifyAmountInPaise = 100;
+    const verifyAmountInPaise = authAmountInPaise;
     const options = {
       amount: verifyAmountInPaise,
       currency: plan.currency || 'INR',
@@ -1797,7 +1802,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
         storeName: tenant.businessName,
         planId: plan._id.toString(),
         planName: plan.name,
-        authAmount: '1',
+        authAmount: String(authAmountRupees),
         recurringAmount: String(check.amount),
         cycle: check.cycleLabel,
       },
@@ -1815,7 +1820,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
       phone: tenant.phone || req.user?.phone || '',
       type: 'AUTOPAY_VERIFICATION',
       status: 'PENDING',
-      amount: 1,
+      amount: authAmountRupees,
       currency: plan.currency || 'INR',
       paymentMethod: 'UPI AutoPay',
       planName: plan.name,
@@ -1831,6 +1836,7 @@ exports.setupAutoPayMandateOrder = async (req, res) => {
       mode: 'ORDER',
       orderId: order.id,
       amount: order.amount,
+      authAmount: authAmountRupees,
       displayAmount: check.amount,
       cycleLabel: check.cycleLabel,
       nextDebitDate: currentSub.endDate,
@@ -1940,7 +1946,7 @@ exports.verifyAutoPayMandate = async (req, res) => {
     let verifiedVia = 'SIGNATURE';
     let resolvedOrderId = effectiveOrderId;
     let resolvedSubId = effectiveSubId;
-    let paidAmountRupees = 1;
+    let paidAmountRupees = check.authAmount ?? (Number(check.amount) >= 5 ? 5 : 1);
     let resolvedMethod = method || 'UPI (Google Pay / PhonePe)';
     let pendingState = false;
     let failureReason = 'Razorpay mandate signature & API verification failed';

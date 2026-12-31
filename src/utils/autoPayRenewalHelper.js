@@ -95,6 +95,7 @@ function isAddonOnlyRazorpayInvoice(inv, planPrice = 0) {
       (li) => li.type === 'addon' || /mandate\s*verification/i.test(String(li.name || ''))
     );
   }
+  if (/mandate\s*verification/i.test(String(inv.description || ''))) return true;
   return Number(inv.amount) === 100 && Number(planPrice) > 1;
 }
 
@@ -1119,11 +1120,12 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
       if (inv?.id) knownInvIds.add(String(inv.id));
       if (inv?.order_id) knownSubOrderIds.add(String(inv.order_id));
 
-      // On ₹1 plans without pre-expanded line_items, fetch full invoice first so we never mistake ₹1 verification addon for cycle debit
+      // Fetch full invoice if payment/order metadata missing OR if line_items need inspecting on unbilled addon invoices
       const needsLineItemFetch =
         inv.id &&
-        ((!inv.payment_id || !inv.order_id) ||
-          (subPlanPrice <= 1 && (!Array.isArray(inv.line_items) || inv.line_items.length === 0) && !inv.billing_start && !inv.billing_end));
+        (!inv.payment_id ||
+          !inv.order_id ||
+          (!inv.billing_start && !inv.billing_end && (!Array.isArray(inv.line_items) || inv.line_items.length === 0)));
       if (needsLineItemFetch) {
         const fullInv = await razorpay.invoices.fetch(inv.id).catch(() => null);
         if (fullInv) inv = fullInv;
@@ -1237,7 +1239,10 @@ async function reconcileTenantAutoPayFromRazorpay(tenant, { bypassThrottle = fal
           if (p.invoice_id) {
             const pInv = await razorpay.invoices.fetch(p.invoice_id).catch(() => null);
             if (pInv && isAddonOnlyInvoice(pInv)) continue;
-          } else if (p.notes?.authAmount === '1' && Number(p.amount) === 100) {
+          } else if (
+            Number(p.notes?.authAmount || 0) > 0 &&
+            Number(p.amount) === Math.round(Number(p.notes.authAmount) * 100)
+          ) {
             continue;
           }
           const res = await processAutoPayRenewal({
@@ -1859,7 +1864,9 @@ async function reconcileTenantPendingPayments(
             cleanPayId: authPay?.id || cleanPayId || sId,
             resolvedOrderId: authPay?.order_id || '',
             resolvedSubId: sId,
-            paidAmountRupees: authPay?.amount ? Math.max(1, Math.round(Number(authPay.amount) / 100)) : 1,
+            paidAmountRupees: authPay?.amount
+              ? Math.max(1, Math.round(Number(authPay.amount) / 100))
+              : Math.max(1, Number(draft.amount || rzpSub?.notes?.authAmount || 1)),
             resolvedMethod: formatPaymentMethodFromRazorpay(authPay, 'UPI AutoPay'),
             verifiedVia: 'RAZORPAY_RECOVERY',
             performedByName: performedBy,
@@ -2057,14 +2064,17 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
       for (let inv of invList?.items || []) {
         if (inv?.id) knownInvIds.add(String(inv.id));
         if (inv?.order_id) knownOrderIds.add(String(inv.order_id));
-        if (isAddonOnlyRazorpayInvoice(inv, tenant.autoPayAmount || 0)) continue;
-        if ((!inv.payment_id || !inv.order_id) && inv.id) {
+        if (
+          ((!inv.payment_id || !inv.order_id) ||
+            (!inv.billing_start && !inv.billing_end && (!Array.isArray(inv.line_items) || inv.line_items.length === 0))) &&
+          inv.id
+        ) {
           const fullInv = await razorpay.invoices.fetch(inv.id).catch(() => null);
           if (fullInv) inv = fullInv;
           if (inv?.id) knownInvIds.add(String(inv.id));
           if (inv?.order_id) knownOrderIds.add(String(inv.order_id));
-          if (isAddonOnlyRazorpayInvoice(inv, tenant.autoPayAmount || 0)) continue;
         }
+        if (isAddonOnlyRazorpayInvoice(inv, tenant.autoPayAmount || 0)) continue;
         let payId = inv.payment_id || '';
         let paidAmt = inv.amount_paid || inv.amount;
         let capturedFound = false;
@@ -2314,7 +2324,10 @@ async function reconcileTenantAllRazorpayPayments(tenantId, { orderId = '', paym
       }
     }
 
-    if (notes.type === 'UPI_AUTOPAY_MANDATE' || (notes.authAmount === '1' && Number(p.amount) === 100 && !p.invoice_id)) {
+    if (
+      notes.type === 'UPI_AUTOPAY_MANDATE' ||
+      (Number(notes.authAmount || 0) > 0 && Number(p.amount) === Math.round(Number(notes.authAmount) * 100) && !p.invoice_id)
+    ) {
       const authPlanId = notes.planId || tenant.currentSubscription?.plan?._id;
       const authPlan = authPlanId ? await Plan.findById(authPlanId) : null;
       if (authPlan) {

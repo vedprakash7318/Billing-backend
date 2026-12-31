@@ -687,7 +687,7 @@ exports.handleRazorpayWebhook = async (req, res) => {
     else if (event === 'payment.failed' && tenant) {
       const orderEntity = payload.order?.entity;
       let invoiceEntity = payload.invoice?.entity || null;
-      if (!invoiceEntity && payment?.invoice_id && (subId || notes.authAmount === '1')) {
+      if (!invoiceEntity && payment?.invoice_id && (subId || Number(notes.authAmount || 0) > 0)) {
         try {
           const { client: razorpay } = await getRazorpayClientAndCreds();
           invoiceEntity = await razorpay.invoices.fetch(payment.invoice_id).catch(() => null);
@@ -748,8 +748,8 @@ exports.handleRazorpayWebhook = async (req, res) => {
         const isInitialAuthAttempt =
           isExplicitMandateOrder ||
           isAddonInv ||
-          (orderNotes.authAmount === '1' &&
-            Number(payment?.amount) === 100 &&
+          (Number(orderNotes.authAmount || 0) > 0 &&
+            Number(payment?.amount) === Math.round(Number(orderNotes.authAmount) * 100) &&
             !invoiceEntity?.billing_start &&
             (!subEntity || (Number(subEntity.paid_count || 0) === 0 && !['active', 'pending', 'halted'].includes(subEntity.status))));
 
@@ -889,8 +889,8 @@ exports.handleRazorpayWebhook = async (req, res) => {
         (orderNotes.type === 'UPI_AUTOPAY_MANDATE' ||
           isAddonOnlyInvoice ||
           isAlreadyAuthCharge ||
-          (orderNotes.authAmount === '1' &&
-            Number(effectiveAmount) === 100 &&
+          (Number(orderNotes.authAmount || 0) > 0 &&
+            Number(effectiveAmount) === Math.round(Number(orderNotes.authAmount) * 100) &&
             !payment?.invoice_id &&
             !invoiceEntity &&
             subEntity?.status !== 'active'));
